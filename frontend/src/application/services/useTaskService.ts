@@ -1,6 +1,7 @@
 /**
  * 应用层 - 任务服务 Hook
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback } from 'react';
 import { taskApi } from '../../infrastructure/api/taskApi';
 import type { CreateTaskRequest, Task, TaskListResponse } from '../../domain/entities/task';
@@ -19,8 +20,8 @@ export const useTaskService = () => {
       setCurrentTask(task);
       setTasks(prev => [task, ...prev]);
       return task;
-    } catch (err: any) {
-      const errorMessage = err.response?.data?.detail || '创建任务失败';
+    } catch (err: unknown) {
+      const errorMessage = apiErrorMessage(err, '创建任务失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -35,8 +36,8 @@ export const useTaskService = () => {
       const response: TaskListResponse = await taskApi.listTasks(page, pageSize);
       setTasks(response.data);
       return response;
-    } catch (err: any) {
-      const errorMessage = err.response?.data?.detail || '获取任务列表失败';
+    } catch (err: unknown) {
+      const errorMessage = apiErrorMessage(err, '获取任务列表失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -51,8 +52,8 @@ export const useTaskService = () => {
       const task = await taskApi.getTask(taskId);
       setCurrentTask(task);
       return task;
-    } catch (err: any) {
-      const errorMessage = err.response?.data?.detail || '获取任务详情失败';
+    } catch (err: unknown) {
+      const errorMessage = apiErrorMessage(err, '获取任务详情失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -69,8 +70,8 @@ export const useTaskService = () => {
       if (currentTask?.id === taskId) {
         setCurrentTask(prev => prev ? { ...prev, status: 'cancelled' } : null);
       }
-    } catch (err: any) {
-      const errorMessage = err.response?.data?.detail || '取消任务失败';
+    } catch (err: unknown) {
+      const errorMessage = apiErrorMessage(err, '取消任务失败');
       setError(errorMessage);
       throw err;
     } finally {

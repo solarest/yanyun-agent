@@ -3,6 +3,7 @@
  *
  * 编排发送消息 → SSE 订阅 → 实时更新消息列表的完整流程。
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { sessionApi } from '@infrastructure/api/sessionApi';
 import { taskApi } from '@infrastructure/api/taskApi';
@@ -851,9 +852,7 @@ export const useChat = ({
         disconnectStream();
         connectTaskStream(placeholderMsg);
       } catch (err: unknown) {
-        const errorMessage =
-          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
-          '发送消息失败';
+        const errorMessage = apiErrorMessage(err, '发送消息失败');
         setState((prev) => ({
           ...prev,
           isSending: false,

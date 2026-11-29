@@ -1,6 +1,7 @@
 /**
  * 应用层 - Skill 管理服务 Hook（ZIP 上传模式）
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback } from 'react';
 import { skillApi } from '@infrastructure/api/skillApi';
 import type { Skill } from '@domain/entities/skill';
@@ -20,7 +21,7 @@ export const useSkillManagement = () => {
         setSkills(result.data);
         setTotal(result.total);
       } catch (err) {
-        setError(err instanceof Error ? err.message : '获取 Skill 列表失败');
+        setError(apiErrorMessage(err, '获取 Skill 列表失败', { showClientMessage: true }));
       } finally {
         setIsLoading(false);
       }
@@ -37,7 +38,7 @@ export const useSkillManagement = () => {
       setTotal((prev) => prev + 1);
       return skill;
     } catch (err: unknown) {
-      const msg = extractErrorMessage(err, '上传 Skill 失败');
+      const msg = apiErrorMessage(err, '上传 Skill 失败', { showClientMessage: true });
       setError(msg);
       return null;
     } finally {
@@ -53,7 +54,7 @@ export const useSkillManagement = () => {
       setSkills((prev) => prev.map((s) => (s.id === id ? skill : s)));
       return skill;
     } catch (err: unknown) {
-      const msg = extractErrorMessage(err, '重新上传 Skill 失败');
+      const msg = apiErrorMessage(err, '重新上传 Skill 失败', { showClientMessage: true });
       setError(msg);
       return null;
     } finally {
@@ -70,7 +71,7 @@ export const useSkillManagement = () => {
       setTotal((prev) => prev - 1);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '删除 Skill 失败');
+      setError(apiErrorMessage(err, '删除 Skill 失败', { showClientMessage: true }));
       return false;
     } finally {
       setIsLoading(false);
@@ -84,7 +85,7 @@ export const useSkillManagement = () => {
       setSkills((prev) => prev.map((s) => (s.id === id ? skill : s)));
       return skill;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '切换 Skill 状态失败');
+      setError(apiErrorMessage(err, '切换 Skill 状态失败', { showClientMessage: true }));
       return null;
     }
   }, []);
@@ -101,15 +102,3 @@ export const useSkillManagement = () => {
     toggleSkill,
   };
 };
-
-/** 从 Axios 错误中提取后端返回的 message */
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err && typeof err === 'object' && 'response' in err) {
-    const resp = (err as { response?: { data?: { error?: { message?: string } } } }).response;
-    if (resp?.data?.error?.message) {
-      return resp.data.error.message;
-    }
-  }
-  if (err instanceof Error) return err.message;
-  return fallback;
-}

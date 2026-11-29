@@ -1,3 +1,4 @@
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useEffect, useState } from 'react';
 import { agentApi } from '@infrastructure/api/agentApi';
 import type { ToolDef } from '@domain/entities/agentTools';
@@ -15,7 +16,7 @@ export function useToolCatalog() {
         setTools(response.tools);
         setError(null);
       } catch (err) {
-        setError(err instanceof Error ? err.message : '获取工具列表失败');
+        setError(apiErrorMessage(err, '获取工具列表失败', { showClientMessage: true }));
       } finally {
         setIsLoading(false);
       }

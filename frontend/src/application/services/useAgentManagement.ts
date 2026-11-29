@@ -1,6 +1,7 @@
 /**
  * 应用层 - Agent 管理服务 Hook
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback } from 'react';
 import { agentApi } from '@infrastructure/api/agentApi';
 import type {
@@ -27,7 +28,7 @@ export const useAgentManagement = () => {
         setAgents(result.data);
         setTotal(result.total);
       } catch (err) {
-        setError(err instanceof Error ? err.message : '获取 Agent 列表失败');
+        setError(apiErrorMessage(err, '获取 Agent 列表失败', { showClientMessage: true }));
       } finally {
         setIsLoading(false);
       }
@@ -43,7 +44,7 @@ export const useAgentManagement = () => {
       setCurrentAgent(agent);
       return agent;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '获取 Agent 详情失败');
+      setError(apiErrorMessage(err, '获取 Agent 详情失败', { showClientMessage: true }));
       return null;
     } finally {
       setIsLoading(false);
@@ -58,7 +59,7 @@ export const useAgentManagement = () => {
       setAgents((prev) => [agent, ...prev]);
       return agent;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建 Agent 失败');
+      setError(apiErrorMessage(err, '创建 Agent 失败', { showClientMessage: true }));
       return null;
     } finally {
       setIsLoading(false);
@@ -75,7 +76,7 @@ export const useAgentManagement = () => {
         setCurrentAgent(agent);
         return agent;
       } catch (err) {
-        setError(err instanceof Error ? err.message : '更新 Agent 失败');
+        setError(apiErrorMessage(err, '更新 Agent 失败', { showClientMessage: true }));
         return null;
       } finally {
         setIsLoading(false);
@@ -95,7 +96,7 @@ export const useAgentManagement = () => {
       }
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '删除 Agent 失败');
+      setError(apiErrorMessage(err, '删除 Agent 失败', { showClientMessage: true }));
       return false;
     } finally {
       setIsLoading(false);
@@ -117,7 +118,7 @@ export const useAgentManagement = () => {
         }
         return config;
       } catch (err) {
-        setError(err instanceof Error ? err.message : '更新配置失败');
+        setError(apiErrorMessage(err, '更新配置失败', { showClientMessage: true }));
         return null;
       } finally {
         setIsLoading(false);

@@ -90,3 +90,53 @@ test('团队列表和详情显示同一状态标签，列表保留各状态颜�
     assert.ok(detail.find(node => node.type === 'span' && node.children.join('') === `状态: ${label}`));
   }
 });
+
+test('团队列表把 FastAPI 校验消息显示为文字', async (t) => {
+  const detail = [
+    { loc: ['query', 'page'], msg: 'Input should be greater than or equal to 1', type: 'greater_than_equal' },
+    { loc: ['query', 'page_size'], msg: 'Input should be a valid integer', type: 'int_parsing' },
+  ];
+  t.mock.method(teamApi, 'list', async () => { throw { response: { data: { detail } } }; });
+  const view = await mount(t, '/teams');
+  assert.ok(view.find(node => node.children.join('') === detail.map(issue => issue.msg).join(' / ')));
+});
+
+test('任务查询保留服务端消息、动作提示和原始异常', async (t) => {
+  const { taskApi } = await vite.ssrLoadModule('/src/infrastructure/api/taskApi.ts');
+  const { useTaskService } = await vite.ssrLoadModule('/src/application/services/useTaskService.ts');
+  let controller;
+  function View() {
+    controller = useTaskService();
+    return createElement('p', null, controller.error);
+  }
+  let thrown;
+  t.mock.method(taskApi, 'getTask', async () => { throw thrown; });
+  let view;
+  await act(async () => { view = create(createElement(View)); });
+  t.after(() => act(async () => view.unmount()));
+  for (const [error, expected] of [
+    [{ response: { data: { detail: { error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } } } } }, '任务不存在'],
+    [{ response: { data: { detail: { error: { code: 'TASK_NOT_FOUND' } } } } }, '获取任务详情失败'],
+    [Error('offline'), '获取任务详情失败'],
+  ]) {
+    thrown = error;
+    await act(async () => {
+      await assert.rejects(controller.fetchTask('missing'), actual => actual === thrown);
+    });
+    assert.equal(view.root.findByType('p').children.join(''), expected);
+  }
+});
+
+test('API 错误兼容纯文本、旧 Skill 响应与无响应的网络异常', async () => {
+  const { apiErrorMessage } = await vite.ssrLoadModule('/src/infrastructure/api/client.ts');
+  const wrap = data => ({ response: { data } });
+  for (const [error, expected] of [
+    [wrap({ detail: 'Team not found' }), 'Team not found'],
+    [wrap({ error: { message: 'invalid ZIP' } }), 'invalid ZIP'],
+    [wrap({ detail: [{ msg: 'required', input: 'private' }, {}] }), 'required'],
+    [wrap({ detail: { error: { message: [] } } }), '操作失败'],
+    [wrap({ detail: null }), '操作失败'],
+    [null, '操作失败'],
+  ]) assert.equal(apiErrorMessage(error, '操作失败'), expected);
+  assert.equal(apiErrorMessage(Error('offline'), '操作失败', { showClientMessage: true }), 'offline');
+});

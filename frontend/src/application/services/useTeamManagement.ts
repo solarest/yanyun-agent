@@ -1,6 +1,7 @@
 /**
  * 应用层 - Team 管理服务 Hook
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback } from 'react';
 import { teamApi } from '@infrastructure/api/teamApi';
 import type {
@@ -10,15 +11,6 @@ import type {
   UpdateTeamRequest,
   ExecuteTeamResponse,
 } from '@domain/entities/team';
-
-/** 从捕获的错误中提取可读消息（兼容 axios 错误和普通 Error） */
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err && typeof err === 'object' && 'response' in err) {
-    const axiosErr = err as { response?: { data?: { detail?: string } } };
-    return axiosErr.response?.data?.detail || fallback;
-  }
-  return err instanceof Error ? err.message : fallback;
-}
 
 export const useTeamManagement = () => {
   const [teams, setTeams] = useState<Team[]>([]);
@@ -35,7 +27,7 @@ export const useTeamManagement = () => {
       setTeams(result.teams);
       setTotal(result.total);
     } catch (err) {
-      setError(extractErrorMessage(err, '获取 Team 列表失败'));
+      setError(apiErrorMessage(err, '获取 Team 列表失败', { showClientMessage: true }));
     } finally {
       setIsLoading(false);
     }
@@ -49,7 +41,7 @@ export const useTeamManagement = () => {
       setCurrentTeam(team);
       return team;
     } catch (err) {
-      setError(extractErrorMessage(err, '获取 Team 详情失败'));
+      setError(apiErrorMessage(err, '获取 Team 详情失败', { showClientMessage: true }));
       return null;
     } finally {
       setIsLoading(false);
@@ -64,7 +56,7 @@ export const useTeamManagement = () => {
       setTeams((prev) => [team, ...prev]);
       return team;
     } catch (err) {
-      setError(extractErrorMessage(err, '创建 Team 失败'));
+      setError(apiErrorMessage(err, '创建 Team 失败', { showClientMessage: true }));
       return null;
     } finally {
       setIsLoading(false);
@@ -80,7 +72,7 @@ export const useTeamManagement = () => {
         setTeams((prev) => prev.map((t) => (t.id === id ? team : t)));
         return team;
       } catch (err) {
-        setError(extractErrorMessage(err, '更新 Team 失败'));
+        setError(apiErrorMessage(err, '更新 Team 失败', { showClientMessage: true }));
         return null;
       } finally {
         setIsLoading(false);
@@ -100,7 +92,7 @@ export const useTeamManagement = () => {
       }
       return true;
     } catch (err) {
-      setError(extractErrorMessage(err, '删除 Team 失败'));
+      setError(apiErrorMessage(err, '删除 Team 失败', { showClientMessage: true }));
       return false;
     } finally {
       setIsLoading(false);
@@ -115,7 +107,7 @@ export const useTeamManagement = () => {
         const result = await teamApi.execute(teamId, { goal, model, session_id: sessionId });
         return result;
       } catch (err) {
-        setError(extractErrorMessage(err, '执行 Team 失败'));
+        setError(apiErrorMessage(err, '执行 Team 失败', { showClientMessage: true }));
         return null;
       } finally {
         setIsLoading(false);

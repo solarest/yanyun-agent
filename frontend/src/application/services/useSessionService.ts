@@ -1,6 +1,7 @@
 /**
  * 应用层 - Session 管理服务 Hook
  */
+import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback, useEffect } from 'react';
 import { sessionApi } from '../../infrastructure/api/sessionApi';
 import { activeTaskStorage } from '@infrastructure/persistence/activeTaskStorage';
@@ -26,8 +27,7 @@ export const useSessionService = (agentId: string) => {
       setSessions(response.data);
       return response;
     } catch (err: unknown) {
-      const errorMessage = (err as { response?: { data?: { detail?: string } } })
-        ?.response?.data?.detail || '获取会话列表失败';
+      const errorMessage = apiErrorMessage(err, '获取会话列表失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -46,8 +46,7 @@ export const useSessionService = (agentId: string) => {
       setMessages([]);
       return session;
     } catch (err: unknown) {
-      const errorMessage = (err as { response?: { data?: { detail?: string } } })
-        ?.response?.data?.detail || '创建会话失败';
+      const errorMessage = apiErrorMessage(err, '创建会话失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -65,8 +64,7 @@ export const useSessionService = (agentId: string) => {
       setMessages(detail.messages);
       return detail;
     } catch (err: unknown) {
-      const errorMessage = (err as { response?: { data?: { detail?: string } } })
-        ?.response?.data?.detail || '获取会话详情失败';
+      const errorMessage = apiErrorMessage(err, '获取会话详情失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -94,8 +92,7 @@ export const useSessionService = (agentId: string) => {
       }
       return updated;
     } catch (err: unknown) {
-      const errorMessage = (err as { response?: { data?: { detail?: string } } })
-        ?.response?.data?.detail || '更新会话失败';
+      const errorMessage = apiErrorMessage(err, '更新会话失败');
       setError(errorMessage);
       throw err;
     } finally {
@@ -115,8 +112,7 @@ export const useSessionService = (agentId: string) => {
         setMessages([]);
       }
     } catch (err: unknown) {
-      const errorMessage = (err as { response?: { data?: { detail?: string } } })
-        ?.response?.data?.detail || '删除会话失败';
+      const errorMessage = apiErrorMessage(err, '删除会话失败');
       setError(errorMessage);
       throw err;
     } finally {
