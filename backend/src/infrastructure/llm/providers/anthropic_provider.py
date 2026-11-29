@@ -29,6 +29,7 @@ class AnthropicProvider(ProviderAdapter):
         kwargs = {
             "model": config.model,
             "temperature": config.temperature,
+            "timeout": config.timeout,
             "max_retries": config.max_retries,
         }
 

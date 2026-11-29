@@ -5,6 +5,7 @@ from typing import Optional
 from langchain_core.language_models import BaseChatModel
 
 from src.domain.value_objects.llm_config import LLMConfig, LLMProvider
+from src.infrastructure.llm.config import LLMSettings
 from src.infrastructure.llm.providers.registry import ProviderRegistry
 from src.infrastructure.llm.callback import LLMCallLogger, LLMUsageCallbackHandler
 
@@ -40,8 +41,6 @@ def create_chat_model(
     Returns:
         LangChain ChatModel 实例（带 CallbackHandler）
     """
-    from src.infrastructure.llm.config import LLMSettings
-
     # 使用 LLMSettings 默认值
     settings = LLMSettings()
     if model is None:
@@ -58,14 +57,16 @@ def create_chat_model(
         model=model,
         temperature=temperature,
         max_tokens=settings.default_max_tokens,
+        timeout=settings.default_timeout,
+        max_retries=settings.default_max_retries,
         enable_thinking=settings.default_enable_thinking,
         thinking_budget=settings.default_thinking_budget,
     )
 
-    return _build_model_with_middleware(config)
+    return _build_model_with_middleware(config, settings)
 
 
-def _build_model_with_middleware(config: LLMConfig) -> BaseChatModel:
+def _build_model_with_middleware(config: LLMConfig, settings: LLMSettings) -> BaseChatModel:
     """构建带中间件的 ChatModel
 
     1. 通过 ProviderRegistry 创建原始模型
@@ -81,7 +82,7 @@ def _build_model_with_middleware(config: LLMConfig) -> BaseChatModel:
         带中间件的 ChatModel 实例
     """
     registry = ProviderRegistry.get_instance()
-    adapter = registry.get_adapter(config)
+    adapter = registry.get_adapter(config, settings=settings)
     model = adapter.create_model(config)
 
     # 挂载回调处理器
