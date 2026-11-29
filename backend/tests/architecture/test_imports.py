@@ -34,6 +34,11 @@ def test_infrastructure_never_imports_presentation(graph):
     assert not edges, sorted(edges)
 
 
+def test_team_execution_uses_injected_repositories(graph):
+    dependencies = graph["src.application.team.execution"]
+    assert not any(name.startswith("src.infrastructure.repositories") for name in dependencies)
+
+
 def test_all_runtime_imports_are_acyclic(graph):
     # CycleError includes a full path through the modules, including function-local imports.
     TopologicalSorter(graph).prepare()

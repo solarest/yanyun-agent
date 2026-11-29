@@ -275,47 +275,28 @@ class TeamExecutionUseCase:
             await message_bus.shutdown()
             raise
 
-    def _get_loop_runner(self, fresh_db_session=None):
-        """获取 AgentLoopRunner 实例
-
-        Args:
-            fresh_db_session: 可选的独立 DB session（用于 member runner 隔离）
-        """
+    def _get_loop_runner(self):
+        """Build the leader runner from the injected repositories."""
         if self._loop_runner_factory:
             return self._loop_runner_factory()
         # Fallback: create from dependencies
         from src.application.services.agent_loop_runner import AgentLoopRunner
         from src.application.services.task_completion_service import TaskCompletionService
         from src.infrastructure.agent.prompt_context_impl import PromptContextImpl
-        from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-        from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
-        from src.infrastructure.repositories.sqlite_session_message_repo import (
-            SQLiteSessionMessageRepository,
-        )
-
-        if fresh_db_session is not None:
-            # Use isolated DB session for member runners
-            task_repo = SQLiteTaskRepository(fresh_db_session)
-            session_repo = SQLiteSessionRepository(fresh_db_session)
-            message_repo = SQLiteSessionMessageRepository(fresh_db_session)
-        else:
-            task_repo = self._task_repo
-            session_repo = self._session_repo
-            message_repo = self._message_repo
 
         completion_service = TaskCompletionService(
-            message_repo=message_repo,
-            task_repo=task_repo,
-            session_repo=session_repo,
+            message_repo=self._message_repo,
+            task_repo=self._task_repo,
+            session_repo=self._session_repo,
         )
         return AgentLoopRunner(
             agent_repo=self._agent_repo,
             llm_provider=self._llm_provider,
             prompt_context=PromptContextImpl(),
-            message_repo=message_repo,
+            message_repo=self._message_repo,
             skill_repo=None,
-            task_repo=task_repo,
-            session_repo=session_repo,
+            task_repo=self._task_repo,
+            session_repo=self._session_repo,
             event_emitter=self._event_emitter,
             tool_registry=self._tool_registry,
             workflow_builder=None,
