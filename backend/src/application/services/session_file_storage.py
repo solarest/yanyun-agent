@@ -28,16 +28,28 @@ class SessionFileStorage:
 
     # ── task directory ──────────────────────────────────────────────
 
+    def _session_dir(self, session_id: str, task_id: str) -> Path | None:
+        if any(not part or Path(part).name != part or part == ".." for part in (session_id, task_id)):
+            return None
+        session_dir = self.base_path / session_id
+        return None if session_dir.is_symlink() else session_dir
+
+    def prepare_event_dir(self, session_id: str, task_id: str) -> Path | None:
+        """Open the event log when the task's producer starts it."""
+        session_dir = self._session_dir(session_id, task_id)
+        if session_dir is None:
+            return None
+        directory = session_dir / task_id
+        if directory.is_symlink() or (directory / "events.jsonl").is_symlink():
+            return None
+        return self.create_task_dir(session_id, task_id)
+
     def find_task_dir(
         self, session_id: str, task_id: str, *, artifact: str = "events.jsonl",
     ) -> Path | None:
         """Locate a task by its existing artifact, including nested sub-agents."""
-        if Path(artifact).name != artifact:
-            return None
-        if any(not part or Path(part).name != part or part == ".." for part in (session_id, task_id)):
-            return None
-        session_dir = self.base_path / session_id
-        if session_dir.is_symlink():
+        session_dir = self._session_dir(session_id, task_id)
+        if session_dir is None or Path(artifact).name != artifact:
             return None
         groups = [session_dir]
         while groups:

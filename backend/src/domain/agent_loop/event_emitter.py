@@ -12,6 +12,9 @@ logger = logging.getLogger(__name__)
 class IEventEmitter(ABC):
     """Agent Loop 事件发射器接口。"""
 
+    def start_task_stream(self, session_id: str, task_id: str) -> None:
+        """Allow a durable emitter to prepare a new task's event log before the first event."""
+
     @abstractmethod
     async def emit(self, task_id: str, event_type: str, payload: Dict[str, Any]) -> None:
         """发射一个事件。"""

@@ -474,3 +474,148 @@ async def test_failed_chunk_flush_keeps_only_unwritten_chunks_for_retry(disk, mo
     events = storage.read_events(directory)
     assert [event["seq"] for event in events] == [1, 2, 3]
     assert events[1]["data"]["text"] == "second"
+
+
+async def test_late_team_streams_replay_assignment_and_member_approval(disk, tmp_path, monkeypatch):
+    from langchain_core.messages import AIMessageChunk, ToolMessage
+    from src.domain.agent import Agent
+    from src.domain.team.entity import Team
+    from src.domain.team.member import TeamMember
+    from src.domain.team.values import TeamRole
+    from src.domain.tools import RegisteredTool, ToolPolicy
+    from src.infrastructure.agent import SQLiteAgentRepository, graph_resume_manager as resumes
+    from src.infrastructure.database import Base
+    from src.infrastructure.llm import llm_provider_impl
+    from src.infrastructure.repositories.sqlite_team_repo import SQLiteTeamRepository
+    from src.infrastructure.tools.register import decorator
+    from src.presentation.routes import tasks as task_routes
+
+    _, sessions = disk
+    engine = sessions.kw["bind"]
+    async with engine.begin() as db:
+        await db.exec_driver_sql("PRAGMA journal_mode=WAL")
+        await db.run_sync(Base.metadata.create_all)
+    async with sessions() as db:
+        agents, teams_repo = SQLiteAgentRepository(db), SQLiteTeamRepository(db)
+        await agents.add(Agent(id="lead", name="Lead"))
+        await agents.add(Agent(id="worker", name="Worker"))
+        await teams_repo.add(Team(id="review", name="Review", leader_id="lead"))
+        await teams_repo.add_member(
+            TeamMember(team_id="review", agent_id="lead", role=TeamRole.LEADER)
+        )
+        await teams_repo.add_member(
+            TeamMember(team_id="review", agent_id="worker", role=TeamRole.MEMBER)
+        )
+
+    manager = resumes.GraphResumeManager()
+    monkeypatch.setattr(resumes, "_default_resume_manager", manager)
+    dependencies.get_pending_approval_registry.cache_clear()
+    monkeypatch.setattr(database, "async_engine", engine)
+    note = AsyncMock()
+    tools = dependencies.create_tool_registry().list_tools()
+    inert = RegisteredTool(name="shell", description="Local review", func=note, policy=ToolPolicy())
+    monkeypatch.setattr(
+        decorator,
+        "get_collected_tools",
+        lambda: [inert if tool.name == "shell" else tool for tool in tools],
+    )
+    member_seen = asyncio.Future()
+
+    class OfflineTeamModel:
+        def create_chat_model(self, model):
+            return self
+
+        def bind_tools(self, tools):
+            return self
+
+        async def astream(self, messages, config):
+            task_id = config["metadata"]["task_id"]
+            if isinstance(messages[-1], ToolMessage):
+                yield AIMessageChunk(content="Review complete")
+            elif task_id.startswith("team-sub-"):
+                member_seen.set_result(task_id)
+                yield AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "shell",
+                            "id": "note",
+                            "args": {"command": "echo preview > note.txt"},
+                        }
+                    ],
+                )
+            else:
+                yield AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "assign_team_task",
+                            "id": "assignment",
+                            "args": {"agent_id": "worker", "task_description": "Review note"},
+                        }
+                    ],
+                )
+
+    model = OfflineTeamModel()
+    monkeypatch.setattr(dependencies, "get_llm_provider", lambda: model)
+    monkeypatch.setattr(llm_provider_impl, "LLMProviderImpl", lambda: model)
+    app = app_with(get_event_service())
+    app.include_router(teams.router)
+    app.include_router(task_routes.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        accepted = await client.post(
+            "/api/teams/review/execute", json={"goal": "Review", "workspace": str(tmp_path)}
+        )
+        assert accepted.status_code == 202
+        leader = accepted.json()["execution_id"]
+        child = await asyncio.wait_for(member_seen, 5)
+        async with asyncio.timeout(5):
+            while not await manager.get(child):
+                await asyncio.sleep(0.005)
+        body = {"toolCallId": "note", "decision": "deny", "sub_task_id": child}
+        try:
+            # The browser opens after the card was offered. No subscriber was present before this point.
+            archive = get_event_service()
+            recorded = [
+                [json.loads(row)["event_type"] for row in await archive.get_all_events(task_id)]
+                for task_id in (leader, child)
+            ]
+            assert (
+                "team:task:assigned" in recorded[0],
+                "tool:confirmation_required" in recorded[1],
+            ) == (True, True)
+            cold = app_with(get_event_service())
+            async with subscription(cold, leader) as read:
+                while (entry := frame(await read()))["event_type"] != "team:task:assigned":
+                    pass
+            assert entry["data"]["task_id"] == child
+            async with subscription(cold, child) as read:
+                while (entry := frame(await read()))["event_type"] != "tool:confirmation_required":
+                    pass
+            assert (entry["data"]["taskId"], entry["data"]["toolCallId"]) == (child, "note")
+        finally:
+            decision = await client.post(f"/api/tasks/{child}/approvals", json=body)
+            assert decision.status_code == 200, decision.text
+            async with asyncio.timeout(5):
+                while True:
+                    async with sessions() as db:
+                        team = await SQLiteTeamRepository(db).get_by_id("review")
+                    if team.status.value in ("completed", "failed"):
+                        break
+                    await asyncio.sleep(0.005)
+        assert team.status.value == "completed"
+        note.assert_not_awaited()
+
+
+async def test_team_with_unavailable_event_directory_can_still_publish_live(disk):
+    storage, _ = disk
+    storage.base_path.parent.mkdir(parents=True)
+    storage.base_path.write_text("blocked")
+    service = get_event_service()
+    queue = await service.subscribe("execution")
+    service.start_task_stream("session", "execution")
+    await service.emit("execution", "team:execution:started", {})
+    assert json.loads(queue.get_nowait())["event_type"] == "team:execution:started"
+    assert storage.base_path.read_text() == "blocked"

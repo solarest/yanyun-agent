@@ -155,6 +155,8 @@ class TeamExecutionUseCase:
         # 持久化 leader task（TaskCompletionService 需要从 DB 更新）
         if self._task_repo:
             leader_task = await self._task_repo.add(leader_task)
+        if isinstance(self._event_emitter, IEventEmitter):
+            self._event_emitter.start_task_stream(leader_task.session_id, leader_task.id)
 
         # 7. 发射 team:execution:started 事件
         if self._event_emitter:

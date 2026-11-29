@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import logging
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -17,6 +18,8 @@ from src.application.dtos.event_dto import SSEEventDTO
 from src.domain.entities.event_types import AgentEventType
 from src.domain.services import IEventEmitter
 from src.domain.task.entity import Task
+
+logger = logging.getLogger(__name__)
 
 
 class StreamEventService(IEventEmitter):
@@ -39,6 +42,17 @@ class StreamEventService(IEventEmitter):
         self._chunk_buffers: Dict[str, deque[SSEEventDTO]] = defaultdict(deque)
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._chunk_flush_size = chunk_flush_size
+
+    def start_task_stream(self, session_id: str, task_id: str) -> None:
+        if self._file_storage is None:
+            return
+        try:
+            directory = self._file_storage.prepare_event_dir(session_id, task_id)
+            if directory is not None:
+                self.set_task_dir(task_id, directory)
+        except OSError:
+            self._sequences.setdefault(task_id, 0)
+            logger.warning("Could not open the task event log for %s", task_id, exc_info=True)
 
     def set_task_dir(self, task_id: str, task_dir: Path) -> None:
         """Register the file storage directory for a task."""

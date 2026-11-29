@@ -16,6 +16,7 @@ import logging
 import uuid
 from typing import Optional
 
+from src.domain.agent_loop.event_emitter import IEventEmitter
 from src.domain.tools import ToolContext, ToolResult
 from src.domain.team.message import TeamMessage
 from src.domain.team.values import MessageType
@@ -246,6 +247,8 @@ async def assign_team_task(
                 started_at=dt.now(),
             )
             sub_task = await member_task_repo.add(sub_task)
+            if isinstance(event_emitter, IEventEmitter):
+                event_emitter.start_task_stream(sub_task.session_id, sub_task.id)
 
             completion_service = TaskCompletionService(
                 message_repo=member_message_repo,
