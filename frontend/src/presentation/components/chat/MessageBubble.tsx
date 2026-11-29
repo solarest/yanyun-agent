@@ -438,8 +438,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                               riskReason={t.riskReason}
                               submitted={confirmSubmitted.has(t.key)}
                               timestamp={message.created_at}
-                              onDecision={(decision) => {
-                                approvalApi.postApproval(
+                              onDecision={async (decision) => {
+                                await approvalApi.postApproval(
                                   message.task_id || '',
                                   t.key,
                                   decision,

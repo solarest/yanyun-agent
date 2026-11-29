@@ -96,7 +96,7 @@ async function mount(t, { stored, active = emptyTasks, history = [] } = {}) {
     });
     views.push(view);
     return {
-      sources, details, queries,
+      sources, details, queries, root: view.root,
       stored: () => JSON.parse(storage.get('activeTaskState') ?? 'null'),
       messages: () => view.root.findByType(MessageList).props.messages,
       unmount: () => act(async () => view.unmount()),
@@ -120,6 +120,41 @@ async function mount(t, { stored, active = emptyTasks, history = [] } = {}) {
   }
   return { ...await openTab(), openTab };
 }
+
+test('聊天审批等待服务端确认，失败后可在同一卡片重试', async (t) => {
+  const page = await mount(t, {
+    stored: remembered, active: async () => ({ tasks: [{ task_id: 'active' }] }),
+  });
+  const { approvalApi } = await vite.ssrLoadModule('/src/infrastructure/api/approvals.ts');
+  const requests = [];
+  t.mock.method(approvalApi, 'postApproval', (...args) => new Promise((resolve, reject) => {
+    requests.push({ args, resolve, reject });
+  }));
+  const tool = { toolName: 'review_note', toolCallId: 'card', input: { command: '查看备注' } };
+  await page.emit('tool:call', tool);
+  await page.emit('tool:confirmation_required', { ...tool, riskReason: '需要确认' });
+
+  const decisionButtons = () => page.root.findAllByType('button').filter(
+    button => ['本次允许', '全部允许', '拒绝'].includes(button.children[0]),
+  );
+  const deny = () => decisionButtons().find(button => button.children[0] === '拒绝');
+  act(() => { deny().props.onClick(); });
+  assert.equal(decisionButtons().length, 3);
+  assert.ok(decisionButtons().every(button => button.props.disabled));
+  await act(async () => requests[0].reject({
+    response: { status: 404, data: { detail: { error: { message: '审批暂未就绪' } } } },
+  }));
+  assert.equal(page.root.findByProps({ role: 'alert' }).children.join(''), '审批暂未就绪');
+  assert.ok(decisionButtons().every(button => !button.props.disabled));
+  act(() => { deny().props.onClick(); });
+  await act(async () => requests[1].resolve({ status: 200 }));
+  assert.deepEqual(requests.map(request => request.args), [
+    ['active', 'card', 'deny'], ['active', 'card', 'deny'],
+  ]);
+  assert.equal(decisionButtons().length, 0);
+  assert.equal(page.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(page.root.findAll(node => node.type === 'span' && node.children.join('') === '已确认：拒绝').length, 1);
+});
 
 test('刷新恢复所选会话并采用服务端最新任务，单条 SSE 连接分流子任务并用已保存消息替换主占位', async (t) => {
   const child = { ...message('previous-child'), meta: { isSubAgent: true }, content: '已保存的子消息' };

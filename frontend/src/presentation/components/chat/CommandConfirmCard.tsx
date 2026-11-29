@@ -4,8 +4,9 @@
  * 克隆 ClarifyCard 形态：受控的 submitted / disabled、只读已应答态。
  * 三按钮：本次允许 / 全部允许 / 拒绝。
  */
-import React, { useCallback, useState } from 'react';
+import React, { useState } from 'react';
 import type { ApprovalDecision } from '@domain/entities/events';
+import { apiErrorMessage } from '@infrastructure/api/client';
 
 interface CommandConfirmCardProps {
   command: string;
@@ -14,7 +15,7 @@ interface CommandConfirmCardProps {
   /** 外部控制提交状态：true 时显示已处理记录，false 时显示交互按钮 */
   submitted?: boolean;
   timestamp?: string;
-  onDecision?: (decision: ApprovalDecision) => void;
+  onDecision?: (decision: ApprovalDecision) => void | Promise<void>;
 }
 
 const DECISIONS: { value: ApprovalDecision; label: string; destructive?: boolean }[] = [
@@ -40,20 +41,25 @@ export const CommandConfirmCard: React.FC<CommandConfirmCardProps> = ({
   timestamp,
   onDecision,
 }) => {
-  const [internalSubmitted, setInternalSubmitted] = useState(false);
   const [chosen, setChosen] = useState<ApprovalDecision | null>(null);
-  const submitted = externalSubmitted || internalSubmitted;
-  const canSubmit = !!onDecision && !disabled && !submitted;
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const submitted = externalSubmitted || chosen !== null;
+  const canSubmit = !!onDecision && !disabled && !submitted && !submitting;
 
-  const decide = useCallback(
-    (decision: ApprovalDecision) => {
-      if (!canSubmit) return;
-      setInternalSubmitted(true);
+  async function decide(decision: ApprovalDecision) {
+    if (!onDecision || !canSubmit) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      await onDecision(decision);
       setChosen(decision);
-      onDecision?.(decision);
-    },
-    [canSubmit, onDecision],
-  );
+    } catch (err) {
+      setError(apiErrorMessage(err, '审批提交失败，请重试'));
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   // 已提交态：显示处理记录
   if (submitted) {
@@ -86,7 +92,8 @@ export const CommandConfirmCard: React.FC<CommandConfirmCardProps> = ({
           <div className="mt-1 text-xs text-muted-foreground/70">原因：{riskReason}</div>
         )}
       </div>
-      <div className="flex flex-wrap gap-2">
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
+      <div className="flex flex-wrap gap-2" aria-busy={submitting}>
         {DECISIONS.map((d) => (
           <button
             key={d.value}
