@@ -233,20 +233,22 @@ class TaskCompletionService:
                 )
             if error:
                 await event_emitter.emit(task.id, AgentEventType.TASK_FAILED, {"error": error})
-                if self.event_publisher:
-                    await self.event_publisher.publish(TaskFailed(
-                        task_id=task.id,
-                        error=error,
-                        failed_at=task.completed_at,
-                    ))
             else:
                 await event_emitter.emit(task.id, AgentEventType.TASK_COMPLETED, {"result": terminal_result})
-                if self.event_publisher:
-                    await self.event_publisher.publish(TaskCompleted(
-                        task_id=task.id,
-                        result=terminal_result or "",
-                        completed_at=task.completed_at,
-                    ))
+
+            if self.event_publisher:
+                notification = (
+                    TaskFailed(task_id=task.id, error=error, failed_at=task.completed_at)
+                    if error
+                    else TaskCompleted(
+                        task_id=task.id, result=terminal_result or "", completed_at=task.completed_at,
+                    )
+                )
+                try:
+                    await self.event_publisher.publish(notification)
+                except Exception:
+                    # The task and its public terminal event have already been committed.
+                    logger.exception("Failed to publish terminal notification for task %s", task.id)
 
     @staticmethod
     def _build_message_event_payload(message: SessionMessage) -> Dict[str, Any]:

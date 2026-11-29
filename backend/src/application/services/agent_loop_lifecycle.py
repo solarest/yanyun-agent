@@ -83,40 +83,24 @@ class AgentLoopLifecycle:
         )
 
         from src.infrastructure.agent.graph_resume_manager import (
-            GraphResumeManager,
             ResumeContext,
             get_default_resume_manager,
         )
 
         resume_mgr = get_default_resume_manager()
-        lifecycle = self  # capture for callback
 
         async def _on_resume_complete(result: dict) -> None:
-            """图恢复执行完成后的回调。"""
             try:
-                if lifecycle._task_repo:
-                    task.status = TaskStatus.COMPLETED
-                    task.completed_at = datetime.now()
-                    await lifecycle._task_repo.update(task)
-                await lifecycle._task_completion_service.finalize(
+                await self.handle_normal_completion(
                     task=task,
                     session_id=session_id,
                     result=result,
                     event_emitter=event_emitter,
                     persist_session_messages=persist_session_messages,
-                    task_dir=Path(task_dir) if task_dir else None,
+                    task_dir=task_dir,
                 )
-                # Clean up task_dir registration to prevent memory leak
-                if hasattr(event_emitter, 'remove_task_dir'):
-                    event_emitter.remove_task_dir(task.id)
-                if event_emitter:
-                    await event_emitter.emit(
-                        task.id, AgentEventType.TASK_COMPLETED, {}
-                    )
-            except Exception:
-                logger.exception(
-                    "Resume completion callback failed for task %s", task.id
-                )
+            except Exception as exc:
+                await self.handle_failure(task, exc, event_emitter)
 
         await resume_mgr.register(
             task.id,
