@@ -33,7 +33,7 @@ flowchart LR
 | --- | --- | --- |
 | Agent 七文件与版本 | AgentManagementUseCase → SQLiteAgentRepository。配置列为 identity、soul、agents、bootstrap、memory、tools、user 的 Markdown。 | Prompt、配置 API、团队成员及子 Agent 装配。Agent.memory_md 与可检索的 Memory 记录具有不同语义。 |
 | Session、Task 与 SessionMessage | 常规 SendMessageUseCase 建 Task、写 user_msg.json、更新会话元数据，TaskCompletionService 生成终态回复、segments 与事件。 | list/detail API 返回 SQLite 历史。useSessionService 保存消息数组，useChat 应用实时增量，session:message:saved 携带持久结果。子 Agent 共享会话但跳过普通用户/助手消息对。 |
-| 事件与序号 | StreamEventService 持有进程内序号、订阅队列与缓冲，SessionFileStorage 追加 events.jsonl。 | SSE 先订阅再回放，Last-Event-ID 用于增量；重启时内存目录映射和序号丢失是已复现的缺口。 |
+| 事件与序号 | StreamEventService 持有进程内序号、订阅队列与缓冲，SessionFileStorage 追加 events.jsonl。 | SSE 先订阅再回放，Last-Event-ID 用于增量；重启时按所属会话定位现有日志，从有效最大序号继续。 |
 | 图与检查点 | 正常执行使用进程级 MemorySaver，自定义 saver 用于磁盘恢复。任务目录的 checkpointer.json 保存 storage、writes、blobs；turn_NNN.json 是另一个调试快照。 | GraphResumeManager 和 SSE 的磁盘恢复路径。生产 AgentState 的 add_messages 按 ID 替换、支持 RemoveMessage，另一份列表拼接定义不能替代该契约。 |
 | 文件与目录 | SQLite 固定在 backend/app.db。SessionFileStorage 的默认目录相对于启动时 cwd；技能 ZIP 解包在 backend/storage/skills/<uuid>，路径存在 Skill 表。 | 任务工作区来自 Task.workspace；团队文件浏览使用团队工作区。路径迁移会影响旧记录。启动 init_db 会移除旧 sse_events 表，验证只使用临时数据。 |
 | 任务运行、取消与审批 | app.state.running_tasks 关联 asyncio.Task。审批登记和图恢复上下文均为进程内对象。 | HTTP 取消、审批和断线重连分别消费。工具选择、命令分类、批准决定各有不同的授权作用。 |
@@ -59,4 +59,23 @@ LangGraph 管理循环、消息 reducer 与压缩；LangChain 适配器及 provi
 
 消息对由 SQLite 仓储在同一事务内写入。事件名清单由后端枚举生成，前端的连接实例持有重连计时器。创建与编辑 Agent 共享工具选择组件。图的默认和自定义构建入口使用同一拓扑，文件快照归实际执行任务的 saver 管理，正常和暂停恢复两条路径共用终态服务。
 
-表中的数据库和图装配两组环已消除，AST 门禁覆盖这两个包。逐模块完整依赖图由 `backend/scripts/import_graph.py` 输出 Graphviz DOT，函数内导入也计入。待处理的装配环和更新后的批次状态见[治理任务池](backlog.md)。
+后端初次识别的四个显式运行时环均已消除。L3 提交包含 266 个模块和包、585 条内部运行时引用。全库拓扑排序、domain 依赖方向、infrastructure 对 presentation 的依赖、子任务组合根和 Runner 冷导入均有自动化检查。可在 backend 目录运行 `python scripts/import_graph.py` 输出 Graphviz DOT。
+
+前端在 frontend 目录运行 `npm run --silent deps:graph` 可输出完整 JSON。H4 后从实际 tsconfig 解析到 71 个项目文件和 248 条引用，包含样式、声明和外部包。执行 `npm run deps:graph -- --check` 可检查内部运行时环、领域层向上的类型及运行时引用、未解析的本地路径。
+
+## 跨模块规则与差异
+
+| 领域 | 权威入口、消费者与保留差异 |
+| --- | --- |
+| 页面与样式 | 路由覆盖 Agent 列表、创建、编辑、聊天、旧版单 Agent 页、Skill 管理和团队的列表、创建、详情、执行。index.css 与 Tailwind 提供主题和通用控件。NameAvatar 处理姓名首字、色盘和预览，TeamStatus 提供五种团队标签及未知值回退。成员的 idle/busy/done 和执行页面的运行状态各有自己的类型。 |
+| 任务与消息 | Task 和会话消息是已持久化的数据。页面展示的流式占位由 SSE 派生，落库事件替换占位。activeTaskStorage 对当前聊天的恢复记录按所有者操作。团队执行的恢复记录另有过期时间。 |
+| 服务端契约 | 八个业务路由器公开 43 个操作，健康检查另计。服务端枚举生成前端 SSE 名称，旧消息无 segments 时使用 content。DTO 的线上字段、历史公共 Python 导入及前端本地扩展分别由契约测试覆盖。 |
+| 数据访问与缓存 | Agent、Skill、Team、Session、Message、Task 和 Memory 仓储负责表访问。子任务会话隔离且绑定父引擎。Skill 切换数据库引用后才回收文件包。SSE 从会话目录恢复日志序号；图缓存、浏览器活跃任务、进程内订阅与 SQLite 历史具有不同寿命。 |
+| 配置 | LLMSettings 声明模型、供应商与思考预算。HTTP 和团队成员共享默认设置；模型工厂、ProviderRegistry 和 session_spawn 的重新读取时机仍在任务池。搜索工具独立读取 SEARCH_PROVIDER 与供应商选项。LLM_LOG_DIR 由应用工厂消费。 |
+| 错误与重试 | 模型超时、上下文超限和普通异常由独立处理器分类。工具中间件负责执行结果，HTTP 路由把业务异常映射为 detail。浏览器可能收到字符串、嵌套错误或 FastAPI 校验列表。EventSource 的重连、JSONL 的写入重试和模型调用具有不同的重试条件。 |
+| 可观测性 | 应用工厂将 llm.call、tool.call 与节点日志写入各自文件，并按标签去重处理器。会话事件文件供回放，节点和模型日志供排查。调用日志含业务输入输出，保留期和可见范围由部署决定。 |
+| 身份与权限 | 当前客户端使用 /api 的 Axios 实例，后端允许本地前端来源。工具确认注册表按任务与调用 ID，allow-all 存储按会话与分类。工具可见性、命令授权、HTTP 用户或租户身份属于不同契约。 |
+| 命名与共用设施 | domain.tools、domain.events、domain.task 为对应的运行时类型来源。旧公开导入保留等价对象或有实际差异的构造器。会话 ToolCall、Agent.memory_md 与可检索 Memory、两种 AgentState reducer 各有独立消费者。 |
+| 安装与验证 | setup.sh 用 npm ci 消费锁文件。GitHub Actions 运行安装、后端 pytest、Ruff 未定义名称、前端 node 测试和 tsc/Vite。机器门禁和真实路由用例分别验证依赖方向和外部行为。 |
+
+完整批次和待确认事项见[治理任务池](backlog.md)。
