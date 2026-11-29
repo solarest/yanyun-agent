@@ -5,6 +5,7 @@
  */
 import React, { useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
+import { describeTeamStatus } from '@presentation/components/TeamStatus';
 import { useTeamManagement } from '@application/services/useTeamManagement';
 
 export const TeamDetailPage: React.FC = () => {
@@ -44,10 +45,6 @@ export const TeamDetailPage: React.FC = () => {
   const leader = currentTeam.members?.find((m) => m.role === 'leader');
   const members = currentTeam.members?.filter((m) => m.role === 'member') ?? [];
 
-  const STATUS_LABELS: Record<string, string> = {
-    idle: '空闲', planning: '规划中', executing: '执行中', completed: '已完成', failed: '失败',
-  };
-
   return (
     <div className="mx-auto max-w-4xl p-6">
       {/* 头部 */}
@@ -70,7 +67,7 @@ export const TeamDetailPage: React.FC = () => {
           </Link>
         </div>
         <div className="mt-2 flex items-center gap-3 text-sm text-muted-foreground">
-          <span>状态: {STATUS_LABELS[currentTeam.status] ?? currentTeam.status}</span>
+          <span>状态: {describeTeamStatus(currentTeam.status).label}</span>
           <span>成员: {currentTeam.member_count} 人</span>
         </div>
       </div>

@@ -3,6 +3,7 @@
  */
 import React from 'react';
 import { VIBE_LABELS } from '@application/services/useAgentGenerator';
+import { NameAvatar } from '@presentation/components/NameAvatar';
 import type { GeneratedContent } from '@application/services/useAgentGenerator';
 
 interface LivePreviewProps {
@@ -12,19 +13,6 @@ interface LivePreviewProps {
   generated: GeneratedContent | null;
   avatarColor: string;
 }
-
-export const AVATAR_COLOR_OPTIONS = [
-  '#6366f1',
-  '#8b5cf6',
-  '#ec4899',
-  '#f43f5e',
-  '#f97316',
-  '#eab308',
-  '#22c55e',
-  '#06b6d4',
-  '#3b82f6',
-  '#14b8a6',
-] as const;
 
 /** 从 SOUL.md 内容中提取座右铭 */
 function extractQuote(soulMd: string): string {
@@ -49,14 +37,7 @@ export const LivePreview: React.FC<LivePreviewProps> = ({
 
       <div className="flex flex-col items-center text-center">
         {/* 头像 */}
-        <div
-          className="mb-4 flex h-20 w-20 items-center justify-center rounded-full text-2xl font-bold text-white"
-          style={{
-            backgroundColor: avatarColor,
-          }}
-        >
-          {name ? name.charAt(0).toUpperCase() : '?'}
-        </div>
+        <NameAvatar name={name} previewColor={avatarColor} />
 
         {/* 名称 */}
         <h4 className="mb-2 text-lg font-semibold">

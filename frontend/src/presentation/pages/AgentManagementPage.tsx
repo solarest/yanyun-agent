@@ -7,17 +7,7 @@ import { useAgentManagement } from '@application/services/useAgentManagement';
 import { DeleteAgentDialog } from '@presentation/components/DeleteAgentDialog';
 import { VIBE_LABELS } from '@application/services/useAgentGenerator';
 import type { Agent } from '@domain/entities/agent';
-
-/** 头像颜色生成 */
-function getAvatarColor(name: string): string {
-  const colors = [
-    '#6366f1', '#8b5cf6', '#ec4899', '#f43f5e',
-    '#f97316', '#eab308', '#22c55e', '#06b6d4',
-    '#3b82f6', '#a855f7', '#14b8a6', '#f59e0b',
-  ];
-  const hash = name.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-  return colors[hash % colors.length];
-}
+import { NameAvatar } from '@presentation/components/NameAvatar';
 
 export const AgentManagementPage: React.FC = () => {
   const { agents, isLoading, error, fetchAgents, deleteAgent } =
@@ -91,14 +81,7 @@ export const AgentManagementPage: React.FC = () => {
           >
             <div className="mb-3 flex items-start gap-3">
               {/* 头像 */}
-              <div
-                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-lg font-bold text-white"
-                style={{
-                  backgroundColor: getAvatarColor(agent.name),
-                }}
-              >
-                {agent.name.charAt(0).toUpperCase()}
-              </div>
+              <NameAvatar name={agent.name} entity="agent" />
               <div className="min-w-0 flex-1">
                 <h3 className="truncate font-semibold">{agent.name}</h3>
                 {agent.description && (

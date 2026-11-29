@@ -3,7 +3,8 @@
  */
 import React from 'react';
 import { VibeSelector } from '../VibeSelector';
-import { AVATAR_COLOR_OPTIONS, LivePreview } from '../LivePreview';
+import { AVATAR_COLOR_OPTIONS } from '@presentation/components/NameAvatar';
+import { LivePreview } from '../LivePreview';
 import type { GeneratedContent } from '@application/services/useAgentGenerator';
 
 interface IdentityModelStepProps {

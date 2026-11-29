@@ -6,7 +6,7 @@ import { StepIndicator } from './StepIndicator';
 import { IdentityModelStep } from './steps/IdentityModelStep';
 import { ToolSelector } from '../ToolSelector';
 import { formatEnabledTools } from '@domain/entities/agentTools';
-import { AVATAR_COLOR_OPTIONS } from './LivePreview';
+import { AVATAR_COLOR_OPTIONS } from '@presentation/components/NameAvatar';
 import {
   useAgentGenerator,
   type GeneratedContent,

@@ -5,32 +5,8 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTeamManagement } from '@application/services/useTeamManagement';
 import type { Team } from '@domain/entities/team';
-
-/** 头像颜色生成 */
-function getAvatarColor(name: string): string {
-  const colors = [
-    '#6366f1', '#8b5cf6', '#ec4899', '#f43f5e',
-    '#f97316', '#eab308', '#22c55e', '#06b6d4',
-  ];
-  const hash = name.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-  return colors[hash % colors.length];
-}
-
-const STATUS_LABELS: Record<string, string> = {
-  idle: '空闲',
-  planning: '规划中',
-  executing: '执行中',
-  completed: '已完成',
-  failed: '失败',
-};
-
-const STATUS_COLORS: Record<string, string> = {
-  idle: 'bg-gray-100 text-gray-600',
-  planning: 'bg-blue-100 text-blue-700',
-  executing: 'bg-yellow-100 text-yellow-700',
-  completed: 'bg-green-100 text-green-700',
-  failed: 'bg-red-100 text-red-700',
-};
+import { NameAvatar } from '@presentation/components/NameAvatar';
+import { TeamStatusBadge } from '@presentation/components/TeamStatus';
 
 export const TeamManagementPage: React.FC = () => {
   const { teams, isLoading, error, fetchTeams, deleteTeam } = useTeamManagement();
@@ -98,12 +74,7 @@ export const TeamManagementPage: React.FC = () => {
             className="group rounded-xl border bg-card p-5 transition-shadow hover:shadow-md"
           >
             <div className="mb-3 flex items-start gap-3">
-              <div
-                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-lg font-bold text-white"
-                style={{ backgroundColor: getAvatarColor(team.name) }}
-              >
-                {team.name.charAt(0).toUpperCase()}
-              </div>
+              <NameAvatar name={team.name} entity="team" />
               <div className="min-w-0 flex-1">
                 <h3 className="truncate font-semibold">{team.name}</h3>
                 {team.description && (
@@ -116,11 +87,7 @@ export const TeamManagementPage: React.FC = () => {
 
             {/* 状态与成员数 */}
             <div className="mb-3 flex items-center gap-2">
-              <span
-                className={`rounded-full px-2 py-0.5 text-xs ${STATUS_COLORS[team.status] ?? 'bg-gray-100 text-gray-600'}`}
-              >
-                {STATUS_LABELS[team.status] ?? team.status}
-              </span>
+              <TeamStatusBadge status={team.status} />
               <span className="text-xs text-muted-foreground">
                 {team.member_count} 名成员
               </span>
