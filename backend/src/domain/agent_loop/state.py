@@ -8,8 +8,7 @@ from typing_extensions import TypedDict
 def _merge_messages(left: list, right: list) -> list:
     """Reducer that concatenates two message lists.
 
-    Pure-domain replacement for LangGraph's `add_messages`. Domain layer must not
-    depend on infrastructure frameworks.
+    Preserve every update in the append-only state contract.
     """
     return left + right
 
@@ -23,15 +22,8 @@ def _merge_tool_results(left: dict, right: dict) -> dict:
     return {**left, **right}
 
 
-class AgentState(TypedDict):
-    """Agent 运行状态 — 在节点间传递的共享数据
-
-    这是纯数据结构定义，无框架依赖，符合 DDD 领域层规范。
-    LangGraph 的 StateGraph 使用此 TypedDict 作为状态传递。
-    """
-
-    # === 消息历史 (LangGraph 自动合并) ===
-    messages: Annotated[list, _merge_messages]
+class AgentStateFields(TypedDict):
+    """两种运行图共享的状态字段。各公开类型自行声明带更新语义的通道。"""
 
     # === 任务上下文 ===
     task_id: str
@@ -50,7 +42,6 @@ class AgentState(TypedDict):
 
     # === 工具调用 ===
     pending_tool_calls: List[Dict[str, Any]]
-    tool_results: Annotated[Dict[str, Dict[str, Any]], _merge_tool_results]
     awaiting_user_input: bool
     last_executed_tool_call_ids: List[str]
 
@@ -90,3 +81,10 @@ class AgentState(TypedDict):
 
     parent_task_id: Optional[str]
     """父Agent的task_id(子Agent用)"""
+
+
+class AgentState(AgentStateFields):
+    """追加全部消息，并按工具调用 ID 合并结果。"""
+
+    messages: Annotated[list, _merge_messages]
+    tool_results: Annotated[Dict[str, Dict[str, Any]], _merge_tool_results]
