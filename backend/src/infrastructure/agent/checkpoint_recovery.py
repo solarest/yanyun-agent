@@ -24,6 +24,7 @@ from src.domain.task import ITaskRepository, TaskStatus
 from src.infrastructure.agent.file_backed_saver import FileBackedSaver
 from src.infrastructure.agent.workflow_builder import REQUIRES_LIVE_CONTEXT, AgentWorkflowBuilder
 from src.infrastructure.repositories.message_repositories import background_task_completion
+from src.infrastructure.repositories.sqlite_task_repo import read_sqlite_task
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,11 @@ class StoredCheckpoint:
             TaskCompletionService(None, task_repo, file_storage=storage),
             sessions=sessions,
         )
-        async with services() as (tasks, _):
-            task = await tasks.get_by_id(task_id)
+        if sessions is not None:
+            task = await read_sqlite_task(task_id, sessions=sessions)
+        else:
+            async with services() as (tasks, _):
+                task = await tasks.get_by_id(task_id)
         if task is None or task.status != TaskStatus.RUNNING or not task.session_id:
             return None
         directory = storage.find_task_dir(task.session_id, task_id, artifact="checkpointer.json")

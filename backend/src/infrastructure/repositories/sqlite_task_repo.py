@@ -1,8 +1,11 @@
 """基础设施层 - TaskRepository SQLite 实现"""
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 from sqlalchemy import false, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +13,16 @@ from src.domain.task import CostTracker, ITaskRepository, Task, TaskConfig, Task
 from src.infrastructure.database.models.agent_model import TaskModel
 from src.infrastructure.repositories.sqlite_session_message_repo import SQLiteSessionMessageRepository
 from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
+
+
+async def read_sqlite_task(task_id: str, *, sessions: Callable[[], AsyncSession]) -> Task | None:
+    """Finish one task-row read and return its connection when an SSE client disconnects."""
+    with CancelScope(shield=True):
+        async with sessions() as db:
+            task = await SQLiteTaskRepository(db).get_by_id(task_id)
+    # Honour a disconnect before the caller looks for files or starts recovery.
+    await checkpoint_if_cancelled()
+    return task
 
 
 class SQLiteTaskRepository(ITaskRepository):

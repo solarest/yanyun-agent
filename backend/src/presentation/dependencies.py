@@ -23,7 +23,7 @@ from src.infrastructure.agent import SQLiteAgentRepository
 from src.infrastructure.agent.prompt_context_impl import PromptContextImpl
 from src.infrastructure.llm.config import get_llm_settings
 from src.infrastructure.llm.llm_provider_impl import LLMProviderImpl
-from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
+from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository, read_sqlite_task
 from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
 from src.infrastructure.repositories.sqlite_session_message_repo import (
     SQLiteSessionMessageRepository,
@@ -73,11 +73,10 @@ def get_event_service() -> StreamEventService:
     from src.application.services.session_file_storage import SessionFileStorage
     from src.infrastructure.database.session import AsyncSessionLocal
 
-    async def load_task(task_id: str):
-        async with AsyncSessionLocal() as db:
-            return await SQLiteTaskRepository(db).get_by_id(task_id)
-
-    return StreamEventService(file_storage=SessionFileStorage(), chunk_flush_size=5, load_task=load_task)
+    return StreamEventService(
+        file_storage=SessionFileStorage(), chunk_flush_size=5,
+        load_task=partial(read_sqlite_task, sessions=AsyncSessionLocal),
+    )
 
 
 

@@ -76,7 +76,7 @@ def app_with(service):
 
 
 @asynccontextmanager
-async def subscription(app, task_id, cursor=None):
+async def subscription(app, task_id, cursor=None, *, disconnect_received=None):
     """Run the HTTP ASGI endpoint and read individual SSE frames up to client disconnect."""
     incoming, outgoing = asyncio.Queue(), asyncio.Queue()
     await incoming.put({"type": "http.request", "body": b"", "more_body": False})
@@ -90,7 +90,13 @@ async def subscription(app, task_id, cursor=None):
         "query_string": b"",
         "headers": [(b"last-event-id", str(cursor).encode())] if cursor is not None else [],
     }
-    connection = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+    async def receive():
+        message = await incoming.get()
+        if message["type"] == "http.disconnect" and disconnect_received is not None:
+            disconnect_received.set()
+        return message
+
+    connection = asyncio.create_task(app(scope, receive, outgoing.put))
 
     async def read():
         chunk = await asyncio.wait_for(outgoing.get(), 2)
@@ -150,6 +156,43 @@ async def test_completed_history_replays_in_order_then_client_disconnects(disk, 
         "data": {"n": 7},
         "timestamp": "2026-04-12T12:00:00Z",
     }
+
+
+@pytest.mark.parametrize("lookup", ["replay", "checkpoint"])
+async def test_sse_disconnect_returns_an_inflight_task_read(disk, monkeypatch, lookup):
+    storage, sessions = disk
+    engine = sessions.kw["bind"]
+    item = await task(sessions, "disconnect", TaskStatus.RUNNING)
+    events = get_event_service()
+    if lookup == "checkpoint":
+        # A warm event path skips the replay lookup and reaches checkpoint recovery.
+        events.set_task_dir(item.id, storage.create_task_dir(item.session_id, item.id))
+        await events.emit(item.id, "task:started", {})
+
+    fetched, disconnected, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    read = SQLiteTaskRepository.get_by_id
+
+    async def read_across_disconnect(repo, task_id):
+        result = await read(repo, task_id)
+        fetched.set()
+        await disconnected.wait()
+        # StreamingResponse cancels the sender as it consumes http.disconnect.
+        await asyncio.sleep(0)
+        returned.set()
+        return result
+
+    monkeypatch.setattr(SQLiteTaskRepository, "get_by_id", read_across_disconnect)
+    app = app_with(events)
+    async with subscription(app, item.id, disconnect_received=disconnected) as read_frame:
+        if lookup == "checkpoint":
+            assert frame(await read_frame())["event_type"] == "task:started"
+        await asyncio.wait_for(fetched.wait(), 2)
+        assert engine.pool.checkedout() == 1
+
+    assert returned.is_set()
+    assert engine.pool.checkedout() == 0
+    assert item.id not in app.state.running_tasks
+    assert item.id not in events._subscribers
 
 
 async def test_missing_task_or_history_never_creates_a_directory(disk):
