@@ -6,6 +6,8 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -57,7 +59,9 @@ class SendMessageUseCase:
         running_tasks: Optional[dict[str, asyncio.Task]] = None,
         default_model: str = "gpt-4",
         file_storage=None,
+        runner_scope: Callable[[], AbstractAsyncContextManager["SendMessageUseCase"]] | None = None,
     ):
+        self._runner_scope = runner_scope
         self.session_repo = session_repo
         self.message_repo = message_repo
         self.task_repo = task_repo
@@ -74,7 +78,7 @@ class SendMessageUseCase:
     def from_repositories(
         cls, repos: MessageRepositories, *, llm_provider, event_emitter, tool_registry,
         running_tasks, file_storage=None, prompt_context=None, default_model="gpt-4",
-        runner_default_model=None,
+        runner_default_model=None, runner_scope=None,
     ) -> "SendMessageUseCase":
         title_generator = SessionTitleGenerator(llm_provider=llm_provider, session_repo=repos.sessions)
         completion = TaskCompletionService(
@@ -87,13 +91,19 @@ class SendMessageUseCase:
             session_repo=repos.sessions, event_emitter=event_emitter, tool_registry=tool_registry,
             workflow_builder=None, task_completion_service=completion, file_storage=file_storage,
             default_model=default_model if runner_default_model is None else runner_default_model,
+            release_read_transaction=repos.release_read_transaction,
         )
         return cls(
             session_repo=repos.sessions, message_repo=repos.messages, task_repo=repos.tasks,
             event_emitter=event_emitter, tool_registry=tool_registry, loop_runner=runner,
             title_generator=title_generator, running_tasks=running_tasks, file_storage=file_storage,
-            default_model=default_model,
+            default_model=default_model, runner_scope=runner_scope,
         )
+
+    async def _run_loop(self, **kwargs) -> None:
+        scope = self._runner_scope() if self._runner_scope else nullcontext(self)
+        async with scope as worker:
+            await worker.loop_runner.run(send_message_use_case=worker, **kwargs)
 
     def build_sub_agent_use_case(self, repos: MessageRepositories) -> "SendMessageUseCase | None":
         if self.loop_runner is None or not hasattr(self.loop_runner, "llm_provider"):
@@ -239,7 +249,7 @@ class SendMessageUseCase:
         asyncio_task: asyncio.Task | None = None
         if self.event_emitter and self.tool_registry and self.loop_runner:
             asyncio_task = asyncio.create_task(
-                self.loop_runner.run(
+                self._run_loop(
                     agent_id=agent_id,
                     session_id=session_id,
                     task=task,
@@ -254,7 +264,6 @@ class SendMessageUseCase:
                     parent_system_prompt=parent_system_prompt,
                     allowed_tools=allowed_tools,
                     persist_session_messages=persist_session_messages,
-                    send_message_use_case=self,
                     task_dir=str(task_dir) if task_dir else None,
                     team_mode=team_mode,
                     team_id=team_id,

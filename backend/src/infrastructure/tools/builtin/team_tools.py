@@ -291,6 +291,7 @@ async def assign_team_task(
                 workflow_builder=None,
                 task_completion_service=completion_service,
                 default_model=llm_settings.default_model,
+                release_read_transaction=member_db.rollback,
             )
 
             # 构建 member 的 team_context

@@ -53,6 +53,7 @@ class TeamExecutionUseCase:
         event_emitter: IEventEmitter,
         loop_runner_factory: Any = None,  # AgentLoopRunner 工厂
         default_model: str = "gpt-4",
+        release_read_transaction=None,
     ) -> None:
         self._team_repo = team_repo
         self._agent_repo = agent_repo
@@ -64,6 +65,7 @@ class TeamExecutionUseCase:
         self._event_emitter = event_emitter
         self._loop_runner_factory = loop_runner_factory
         self._default_model = default_model
+        self._release_read_transaction = release_read_transaction
 
     async def execute(
         self,
@@ -319,4 +321,5 @@ class TeamExecutionUseCase:
             workflow_builder=None,
             task_completion_service=completion_service,
             default_model=self._default_model,
+            release_read_transaction=self._release_read_transaction,
         )

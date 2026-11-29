@@ -6,6 +6,7 @@ Context 构建 → Graph 执行 → Lifecycle 处理。
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 from langgraph.errors import GraphInterrupt
@@ -50,7 +51,9 @@ class AgentLoopRunner:
         default_model: str = "gpt-4",
         file_storage=None,
         sub_agent_runtime_scope=None,
+        release_read_transaction: Callable[[], Awaitable[None]] | None = None,
     ):
+        self._release_read_transaction = release_read_transaction
         self.llm_provider = llm_provider
         self._context = AgentLoopContext(
             agent_repo=agent_repo,
@@ -148,6 +151,11 @@ class AgentLoopRunner:
             task_dir=task_dir,
         )
 
+        # Prompt and history are materialized. A slow model or a delegated approval
+        # can now wait without occupying this worker's SQLite connection.
+        if self._release_read_transaction:
+            await self._release_read_transaction()
+
         # 从 config 中提取 event_emitter（build_all 已构建）
         effective_event_emitter = graph_config["configurable"]["event_emitter"]
 
@@ -179,6 +187,7 @@ class AgentLoopRunner:
                     task=task, session_id=session_id, graph=graph, config=graph_config,
                     event_emitter=effective_event_emitter, persist_session_messages=persist_session_messages,
                     task_dir=task_dir, wait_for_completion=wait,
+                    release_read_transaction=self._release_read_transaction,
                 )
             except Exception as exc:
                 await self._lifecycle.handle_failure(task, exc, effective_event_emitter)

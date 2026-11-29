@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -72,6 +73,7 @@ class AgentLoopLifecycle:
         persist_session_messages: bool = True,
         task_dir: Optional[str] = None,
         wait_for_completion: bool = False,
+        release_read_transaction: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """处理人在回路中断（GraphInterrupt）
 
@@ -118,6 +120,9 @@ class AgentLoopLifecycle:
             if self._task_repo:
                 task.status = TaskStatus.RUNNING
                 await self._task_repo.update(task)
+            # The committed update refreshes the row in a new read transaction.
+            if release_read_transaction:
+                await release_read_transaction()
             await resume_mgr.register(task.id, ctx)
             if wait_for_completion:
                 await ctx.finished.wait()

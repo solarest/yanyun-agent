@@ -4,7 +4,8 @@
 """
 
 from contextlib import asynccontextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
+from typing import Annotated
 
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -218,22 +219,23 @@ def get_memory_use_case(
 # === SendMessageUseCase 构建工厂 ===
 
 
-def get_send_message_use_case(request: Request):
-    """构建 SendMessageUseCase — 后台任务使用独立 DB session 与完整依赖图。
-
-    每次调用创建独立的 AsyncSession，供后台 Agent Loop 长期持有。
-    所有仓储、应用服务、用例均在此组装，路由层无需了解具体实现。
-    """
-    from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
-
+def get_send_message_use_case(
+    request: Request, db: Annotated[AsyncSession, Depends(get_async_db)] = None,
+):
+    """Bind request repositories and open a separate SQLite session inside the graph job."""
     from src.application.agent_loop.send_message import SendMessageUseCase
     from src.application.services.session_file_storage import SessionFileStorage
     from src.infrastructure.database.session import async_engine
-    from src.infrastructure.repositories.message_repositories import sqlite_message_repositories
+    from src.infrastructure.repositories.message_repositories import (
+        sqlite_message_repositories,
+        sqlite_sessions_for,
+    )
 
-    bg_db = SAAsyncSession(async_engine)
-    return SendMessageUseCase.from_repositories(
-        sqlite_message_repositories(bg_db),
+    # Direct Python callers can supply their session or close this one as before.
+    repositories = sqlite_message_repositories(db if db is not None else AsyncSession(async_engine))
+    open_session = sqlite_sessions_for(repositories.tasks)
+    build = partial(
+        SendMessageUseCase.from_repositories,
         event_emitter=request.app.state.event_service,
         tool_registry=create_tool_registry(),
         llm_provider=get_llm_provider(),
@@ -242,6 +244,13 @@ def get_send_message_use_case(request: Request):
         file_storage=SessionFileStorage(),
         running_tasks=request.app.state.running_tasks,
     )
+
+    @asynccontextmanager
+    async def runner_scope():
+        async with open_session() as worker_db:
+            yield build(sqlite_message_repositories(worker_db, owned=True))
+
+    return build(repositories, runner_scope=runner_scope)
 
 
 # === TaskManagementUseCase 依赖注入 ===
@@ -308,12 +317,17 @@ def get_team_management_use_case(
     )
 
 
-def get_team_execution_use_case(request: Request):
-    """构建 TeamExecutionUseCase — 每次调用创建独立的依赖图。
+async def run_team_execution(request: Request, **kwargs):
+    """The background coroutine owns its session through completion or cancellation."""
+    from src.infrastructure.database.session import AsyncSessionLocal
 
-    与 get_send_message_use_case 类似，使用独立 DB session 与完整依赖图。
-    """
-    from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
+    async with AsyncSessionLocal() as db:
+        worker = get_team_execution_use_case(request, db, release_read_transaction=db.rollback)
+        return await worker.execute(**kwargs)
+
+
+def get_team_execution_use_case(request: Request, db: AsyncSession | None = None, *, release_read_transaction=None):
+    """Bind a team execution to its caller's SQLite session."""
 
     from src.application.team.execution import TeamExecutionUseCase
     from src.infrastructure.database.session import async_engine
@@ -324,7 +338,7 @@ def get_team_execution_use_case(request: Request):
         SQLiteSessionMessageRepository,
     )
 
-    bg_db = SAAsyncSession(async_engine)
+    bg_db = db if db is not None else AsyncSession(async_engine)
     bg_team_repo = SQLiteTeamRepository(bg_db)
     bg_agent_repo = SQLiteAgentRepository(bg_db)
     bg_task_repo = SQLiteTaskRepository(bg_db)
@@ -347,4 +361,5 @@ def get_team_execution_use_case(request: Request):
         event_emitter=bg_event_emitter,
         loop_runner_factory=None,  # 使用内部 fallback 创建
         default_model=bg_llm_settings.default_model,
+        release_read_transaction=release_read_transaction,
     )

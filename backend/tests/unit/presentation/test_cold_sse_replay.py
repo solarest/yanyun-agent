@@ -251,7 +251,7 @@ async def test_team_leader_can_subscribe_immediately_after_accepted(disk, monkey
     monkeypatch.setattr(
         dependencies,
         "get_team_execution_use_case",
-        lambda request: SimpleNamespace(execute=execute),
+        lambda request, db, **kwargs: SimpleNamespace(execute=execute),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -576,6 +576,7 @@ async def test_late_team_streams_replay_assignment_and_member_approval(disk, tmp
                 await asyncio.sleep(0.005)
         body = {"toolCallId": "note", "decision": "deny", "sub_task_id": child}
         try:
+            assert engine.pool.checkedout() == 0
             # The browser opens after the card was offered. No subscriber was present before this point.
             archive = get_event_service()
             recorded = [

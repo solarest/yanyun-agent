@@ -215,10 +215,7 @@ async def execute_team(
         raise HTTPException(status_code=404, detail=f"Team '{team_id}' not found")
 
     import asyncio
-    from src.presentation.dependencies import get_team_execution_use_case
-
-    # 获取 execution use case（需要 request 上下文）
-    execution_uc = get_team_execution_use_case(request)
+    from src.presentation.dependencies import run_team_execution
 
     # 预生成 execution_id（也是 leader 的 task_id），前端用它连接 SSE
     import uuid
@@ -230,8 +227,8 @@ async def execute_team(
     # 后台异步执行
     # 支持澄清链路：如果传入了 session_id，复用已有会话以保持上下文连续性
     asyncio.create_task(
-        execution_uc.execute(
-            team_id=team_id,
+        run_team_execution(
+            request, team_id=team_id,
             goal=dto.goal,
             session_id=leader_session_id,
             model=dto.model,

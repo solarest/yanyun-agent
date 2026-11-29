@@ -17,13 +17,14 @@ from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepositor
 from src.infrastructure.skills import SQLiteSkillRepository
 
 
-def sqlite_message_repositories(db: AsyncSession) -> MessageRepositories:
+def sqlite_message_repositories(db: AsyncSession, *, owned: bool = False) -> MessageRepositories:
     return MessageRepositories(
         agents=SQLiteAgentRepository(db),
         sessions=SQLiteSessionRepository(db),
         messages=SQLiteSessionMessageRepository(db),
         tasks=SQLiteTaskRepository(db),
         skills=SQLiteSkillRepository(db),
+        release_read_transaction=db.rollback if owned else None,
     )
 
 
@@ -38,7 +39,7 @@ def sqlite_sessions_for(parent: SQLiteTaskRepository):
 @asynccontextmanager
 async def isolated_message_repositories(parent: SQLiteTaskRepository):
     async with sqlite_sessions_for(parent)() as db:
-        yield sqlite_message_repositories(db)
+        yield sqlite_message_repositories(db, owned=True)
 
 
 @asynccontextmanager

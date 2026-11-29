@@ -1,5 +1,6 @@
 """Repository ports used by the message use case and its isolated sub-agents."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from src.domain.agent import IAgentRepository
@@ -15,3 +16,4 @@ class MessageRepositories:
     messages: ISessionMessageRepository
     tasks: ITaskRepository
     skills: ISkillRepository
+    release_read_transaction: Callable[[], Awaitable[None]] | None = None
