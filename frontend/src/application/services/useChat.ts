@@ -5,6 +5,7 @@
  */
 import { apiErrorMessage } from '@infrastructure/api/client';
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { applyToolEvent, bindToolEvents } from './toolEvents';
 import { sessionApi } from '@infrastructure/api/sessionApi';
 import { taskApi } from '@infrastructure/api/taskApi';
 import { activeTaskStorage, type TaskIdentity } from '@infrastructure/persistence/activeTaskStorage';
@@ -294,6 +295,8 @@ export const useChat = ({
   const bindMessageStream = useCallback((
     stream: AgentEventStream,
     messageId: string,
+    taskId: string,
+    readOnly: boolean,
   ) => {
     // 处理思考内容流式输出
     stream.on('thinking:chunk', (data) => {
@@ -321,83 +324,19 @@ export const useChat = ({
       });
     });
 
-    stream.on('tool:call', (data) => {
-      const targetMessageId = data.sub_task_id || messageId;
-      updateMessage(targetMessageId, (msg) => {
-        const segments = [...(msg.segments || [])];
-        segments.push({
-          type: 'tool',
-          content: data.toolName || '',
-          toolInput: data.input || {},
-          toolCallId: data.toolCallId || '',
-          toolStatus: 'running',
-        });
-        return {
-          ...msg,
-          segments,
-          tool_calls: [
-            ...msg.tool_calls,
-            { name: data.toolName || '', id: data.toolCallId || '', input: data.input || {} },
-          ],
-        };
-      });
-    });
-
-    stream.on('tool:result', (data) => {
-      const targetMessageId = data.sub_task_id || messageId;
-      updateMessage(targetMessageId, (msg) => {
-        const segments = [...(msg.segments || [])];
-        // 反向查找最后一个匹配的 tool 片段并更新其结果
-        for (let i = segments.length - 1; i >= 0; i--) {
-          const seg = segments[i];
-          if (
-            seg.type === 'tool' &&
-            seg.toolStatus === 'running' &&
-            (!data.toolCallId || seg.toolCallId === data.toolCallId)
-          ) {
-            segments[i] = {
-              ...seg,
-              toolResult: (data.output ?? data.error ?? '') as string,
-              toolStatus: data.status || 'success',
-            };
-            break;
-          }
+    bindToolEvents(stream, event => {
+      const targetId = event.data.sub_task_id || messageId;
+      updateMessage(targetId, msg => {
+        const segments = applyToolEvent(msg.segments || [], event, taskId, { readOnly });
+        if (event.type === 'call') {
+          const { toolName, toolCallId, input } = event.data;
+          return { ...msg, segments, tool_calls: [...msg.tool_calls, { name: toolName || '', id: toolCallId || '', input: input || {} }] };
         }
-        return {
-          ...msg,
-          segments,
-          tool_results: [
-            ...msg.tool_results,
-            {
-              tool_name: data.toolName || '',
-              id: data.toolCallId || '',
-              status: data.status || 'success',
-              result: data.output ?? data.error ?? '',
-            },
-          ],
-        };
-      });
-    });
-
-    // 危险命令待确认：更新对应 tool 片段为 awaiting_confirmation 并填入风险原因
-    stream.on('tool:confirmation_required', (data) => {
-      const targetMessageId = data.sub_task_id || messageId;
-      updateMessage(targetMessageId, (msg) => {
-        const segments = [...(msg.segments || [])];
-        // 反向查找最后一个匹配的 tool 片段并更新其状态
-        for (let i = segments.length - 1; i >= 0; i--) {
-          const seg = segments[i];
-          if (
-            seg.type === 'tool' &&
-            (!data.toolCallId || seg.toolCallId === data.toolCallId)
-          ) {
-            segments[i] = {
-              ...seg,
-              toolStatus: 'awaiting_confirmation',
-              riskReason: data.riskReason || seg.riskReason,
-            };
-            break;
-          }
+        if (event.type === 'result') {
+          const { toolName, toolCallId, status, output, error } = event.data;
+          return { ...msg, segments, tool_results: [...msg.tool_results, {
+            tool_name: toolName || '', id: toolCallId || '', status: status || 'success', result: output ?? error ?? '',
+          }] };
         }
         return { ...msg, segments };
       });
@@ -468,7 +407,7 @@ export const useChat = ({
     task: TaskIdentity,
     isReplay: boolean,
   ) => {
-    bindMessageStream(stream, placeholderMsgId);
+    bindMessageStream(stream, placeholderMsgId, task.taskId, isReplay);
 
     // —— 阶段变化 ——
     stream.on('phase:changed', (data) => {

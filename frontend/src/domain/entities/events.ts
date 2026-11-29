@@ -8,6 +8,8 @@
 import { SERVER_EVENT_NAMES } from './serverEventNames';
 import type { SessionMessage } from './session';
 import type { AgentPhase } from './task';
+import type { ApprovalDecision, ToolApproval } from './toolApproval';
+export type { ApprovalDecision } from './toolApproval';
 
 /** 所有事件 payload 都包含的基础字段 */
 export interface BaseEventPayload {
@@ -90,14 +92,7 @@ export interface ToolResultPayload extends BaseEventPayload {
   metadata?: Record<string, unknown>;
 }
 
-/** 用户对一条待确认危险命令的决策 */
-export type ApprovalDecision = 'allow_once' | 'allow_all' | 'deny';
-
-/** tool-confirmation_required 事件（危险命令挂起等待确认） */
-export interface ConfirmationRequiredPayload extends BaseEventPayload {
-  toolCallId: string;
-  command: string;
-  riskReason: string;
+export interface ConfirmationRequiredPayload extends BaseEventPayload, ToolApproval {
   workingDir: string;
   options: ApprovalDecision[];
 }

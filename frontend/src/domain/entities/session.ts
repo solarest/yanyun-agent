@@ -2,6 +2,8 @@
  * 领域层 - Session 会话实体定义
  */
 
+import type { ToolApproval } from './toolApproval';
+
 export type SessionStatus = 'active' | 'archived';
 
 export type SessionMessageRole = 'user' | 'assistant' | 'system' | 'tool_summary';
@@ -24,8 +26,9 @@ export interface MessageSegment {
   toolStatus?: string;
   /** 仅 tool 类型：工具调用 ID */
   toolCallId?: string;
-  /** 仅 tool 类型：危险命令风险原因（awaiting_confirmation 时由确认事件填入） */
-  riskReason?: string;
+  toolTaskId?: string;
+  approval?: ToolApproval;
+  approvalReadOnly?: boolean;
 }
 
 export interface Session {

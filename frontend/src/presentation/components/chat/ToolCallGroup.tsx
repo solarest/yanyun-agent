@@ -9,21 +9,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { ToolCallCard } from './ToolCallCard';
 
-interface ToolTimelineItem {
-  key: string;
-  name: string;
-  status: string;
-  result?: string;
-  input?: Record<string, unknown>;
-  args?: Record<string, unknown>;
-}
+import type { ToolApprovals } from '@application/services/useToolApprovals';
+import type { ToolTimelineItem } from './toolTimeline';
+import { CommandConfirmCard } from './CommandConfirmCard';
 
 interface ToolCallGroupProps {
   items: ToolTimelineItem[];
   isStreaming?: boolean;
 }
 
-export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
+const CollapsedToolCalls: React.FC<ToolCallGroupProps> = ({
   items,
   isStreaming = false,
 }) => {
@@ -103,5 +98,36 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
         </div>
       )}
     </div>
+  );
+};
+
+export const ToolCallGroup: React.FC<ToolCallGroupProps & {
+  approvals?: ToolApprovals;
+  activeTaskId?: string | null;
+  timestamp?: string;
+}> = ({ items, isStreaming, approvals, activeTaskId, timestamp }) => {
+  const calls = items.filter(item => !item.approval || item.status !== 'awaiting_confirmation');
+  return (
+    <>
+      {calls.length > 0 && <CollapsedToolCalls items={calls} isStreaming={isStreaming} />}
+      {items.map(item => {
+        const card = item.approval;
+        if (!card) return null;
+        const state = approvals?.get(card);
+        const waiting = item.status === 'awaiting_confirmation';
+        if (!waiting && !state?.decision && !state?.submitting) return null;
+        return <CommandConfirmCard
+          key={item.key}
+          command={card.command}
+          riskReason={card.riskReason}
+          timestamp={timestamp}
+          decision={state?.decision}
+          submitting={!!state?.submitting}
+          error={state?.error}
+          onDecision={waiting && approvals && activeTaskId === card.taskId && !item.approvalReadOnly
+            ? decision => approvals.submit(card, decision) : undefined}
+        />;
+      })}
+    </>
   );
 };

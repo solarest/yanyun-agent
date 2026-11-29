@@ -147,13 +147,70 @@ test('聊天审批等待服务端确认，失败后可在同一卡片重试', as
   assert.equal(page.root.findByProps({ role: 'alert' }).children.join(''), '审批暂未就绪');
   assert.ok(decisionButtons().every(button => !button.props.disabled));
   act(() => { deny().props.onClick(); });
+  await page.emit('tool:result', { ...tool, status: 'error', error: '用户拒绝' });
+  const saved = { ...message('saved', 'active'), content: '已处理', segments: [
+    { type: 'tool', content: 'review_note', toolCallId: 'card', toolStatus: 'error', toolResult: '用户拒绝' },
+  ] };
+  await page.emit('session:message:saved', { taskId: 'active', message: saved });
+  await page.emit('task:completed', { taskId: 'active', result: '已处理' });
+  assert.deepEqual(page.messages().map(m => m.id), ['saved']);
   await act(async () => requests[1].resolve({ status: 200 }));
   assert.deepEqual(requests.map(request => request.args), [
-    ['active', 'card', 'deny'], ['active', 'card', 'deny'],
+    ['active', 'card', 'deny', 'active'], ['active', 'card', 'deny', 'active'],
   ]);
   assert.equal(decisionButtons().length, 0);
   assert.equal(page.root.findAllByProps({ role: 'alert' }).length, 0);
   assert.equal(page.root.findAll(node => node.type === 'span' && node.children.join('') === '已确认：拒绝').length, 1);
+});
+
+test('嵌入的子任务按卡片来源确认，同名的另一张卡仍可操作', async (t) => {
+  const page = await mount(t, {
+    stored: remembered, active: async () => ({ tasks: [{ task_id: 'active' }] }),
+  });
+  const { apiClient } = await vite.ssrLoadModule('/src/infrastructure/api/client.ts');
+  const post = t.mock.method(apiClient, 'post', async () => ({ status: 200 }));
+  for (const child of ['first-child', 'second-child']) {
+    await page.emit('sub_agent:started', { sub_task_id: child, description: child });
+    const scope = { taskId: 'active', sub_task_id: child, toolCallId: 'shared' };
+    await page.emit('tool:call', { ...scope, toolName: 'review_note', input: { command: '草稿' } });
+    await page.emit('tool:confirmation_required', { ...scope, command: '核对 ' + child, riskReason: '需本人确认' });
+    await page.emit('tool:result', { ...scope, toolName: 'review_note', status: 'error', metadata: { confirmation_required: true } });
+  }
+  const childButton = id => page.root.find(node => node.type === 'button' &&
+    node.findAll(n => n.type === 'span' && n.children.includes(id)).length > 0);
+  const toggle = id => act(async () => childButton(id).props.onClick());
+  const deny = () => page.root.findAll(node => node.type === 'button' && node.children[0] === '拒绝');
+  assert.deepEqual(page.root.findAll(node => node.type === 'span' && node.children.includes('待确认')).length, 2);
+  await toggle('first-child');
+  assert.ok(page.root.find(node => node.type === 'div' && node.children[0] === '核对 first-child'));
+  await act(async () => deny()[0].props.onClick());
+  await toggle('first-child');
+  await toggle('first-child');
+  assert.equal(deny().length, 0);
+  assert.ok(page.root.find(node => node.type === 'span' && node.children.join('') === '已确认：拒绝'));
+  await toggle('second-child');
+  assert.equal(deny().length, 1);
+  await act(async () => deny()[0].props.onClick());
+  assert.deepEqual(post.mock.calls.map(call => call.arguments), ['first-child', 'second-child'].map(id => [
+    '/tasks/active/approvals', { toolCallId: 'shared', decision: 'deny', sub_task_id: id },
+  ]));
+});
+
+test('独立确认事件可生成卡片，实际工具结果和历史终态都停止交互', async (t) => {
+  const page = await mount(t, { stored: remembered, active: async () => ({ tasks: [{ task_id: 'active' }] }) });
+  const offer = { taskId: 'active', toolCallId: 'receipt', command: '核对备注', riskReason: '需要确认' };
+  await page.emit('tool:confirmation_required', { ...offer, toolCallId: '' });
+  const deny = () => page.root.findAll(node => node.type === 'button' && node.children[0] === '拒绝' && !node.props.disabled);
+  assert.equal(deny().length, 0);
+  await page.emit('tool:confirmation_required', offer);
+  await page.emit('tool:confirmation_required', offer);
+  assert.equal(deny().length, 1);
+  await page.emit('tool:result', { ...offer, toolName: 'review_note', status: 'success', output: '完成' });
+  assert.equal(deny().length, 0);
+  await page.emit('tool:confirmation_required', { ...offer, toolCallId: 'at-end' });
+  assert.equal(deny().length, 1);
+  await page.emit('task:completed', {});
+  assert.equal(deny().length, 0);
 });
 
 test('刷新恢复所选会话并采用服务端最新任务，单条 SSE 连接分流子任务并用已保存消息替换主占位', async (t) => {

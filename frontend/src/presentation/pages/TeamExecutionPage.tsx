@@ -11,6 +11,9 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useTeamManagement } from '@application/services/useTeamManagement';
 import { AgentEventStream } from '@infrastructure/api/eventStream';
+import { applyToolEvent, bindToolEvents, type TimelineSegment } from '@application/services/toolEvents';
+import { useToolApprovals, type ToolApprovals } from '@application/services/useToolApprovals';
+import { buildTimeline, hasPendingApproval, type TimelineRenderItem } from '@presentation/components/chat/toolTimeline';
 import { ToolCallGroup } from '@presentation/components/chat/ToolCallGroup';
 import { ThinkingBlock } from '@presentation/components/chat/ThinkingBlock';
 import { MultiClarifyCard } from '@presentation/components/chat/MultiClarifyCard';
@@ -22,94 +25,19 @@ import type { TeamMember } from '@domain/entities/team';
 
 type RunState = 'idle' | 'running' | 'completed' | 'failed';
 
-/** 时间线段 — 与 chat MessageSegment 保持一致 */
-interface TimelineSegment {
-  type: 'thinking' | 'tool' | 'text' | 'system';
-  content: string;
-  toolCallId?: string;
-  toolName?: string;
-  toolStatus?: string;
-  toolInput?: Record<string, unknown>;
-  toolResult?: string;
-}
-
-/** ToolCallGroup 需要的 item 格式 */
-interface ToolTimelineItem {
-  key: string;
-  name: string;
-  status: string;
-  result?: string;
-  input?: Record<string, unknown>;
-}
-
-/** buildTimeline 渲染项 */
-interface TimelineRenderItem {
-  type: 'thinking' | 'text' | 'tool_group' | 'system' | 'clarify';
-  content?: string;
-  tools?: ToolTimelineItem[];
-  toolCallId?: string;
-}
-
 interface MemberRunState {
   agentId: string;
-  agentName: string;
-  status: 'idle' | 'busy' | 'done';
-  taskId?: string;
-  taskDescription?: string;
-  result?: string;
+  taskId: string;
+  executionId: string;
+  status: 'busy' | 'done';
   segments: TimelineSegment[];
 }
 
-// ═══════════════════════════════════════════════════════
-// Segment helpers
-// ═══════════════════════════════════════════════════════
-
-let _sid = 0;
-function nextSid() { _sid += 1; return String(_sid); }
-
-/** 将 TimelineSegment[] 转换为可渲染的时间线项（与 chat buildTimelineFromSegments 一致） */
-function buildTimeline(segments: TimelineSegment[]): TimelineRenderItem[] {
-  const items: TimelineRenderItem[] = [];
-  for (const seg of segments) {
-    if (seg.type === 'system') {
-      items.push({ type: 'system', content: seg.content });
-    } else if (seg.type === 'tool') {
-      // clarify 工具：用 chat 的 MultiClarifyCard 渲染为交互框（而非普通工具卡片）
-      if (seg.toolName === 'clarify' && seg.toolResult) {
-        items.push({ type: 'clarify', content: seg.toolResult, toolCallId: seg.toolCallId });
-      } else {
-        const last = items[items.length - 1];
-        const tool: ToolTimelineItem = {
-          key: seg.toolCallId || nextSid(),
-          name: seg.content || seg.toolName || '',
-          status: seg.toolStatus || 'running',
-          result: seg.toolResult,
-          input: seg.toolInput,
-        };
-        if (last?.type === 'tool_group') {
-          last.tools!.push(tool);
-        } else {
-          items.push({ type: 'tool_group', tools: [tool] });
-        }
-      }
-    } else if (seg.type === 'thinking') {
-      const last = items[items.length - 1];
-      if (last?.type === 'thinking') {
-        last.content = (last.content || '') + (seg.content || '');
-      } else {
-        items.push({ type: 'thinking', content: seg.content || '' });
-      }
-    } else {
-      // text
-      const last = items[items.length - 1];
-      if (last?.type === 'text') {
-        last.content = (last.content || '') + (seg.content || '');
-      } else {
-        items.push({ type: 'text', content: seg.content || '' });
-      }
-    }
-  }
-  return items;
+function appendChunk(segments: TimelineSegment[], type: 'text' | 'thinking', chunk: string): TimelineSegment[] {
+  const last = segments[segments.length - 1];
+  return last?.type === type
+    ? [...segments.slice(0, -1), { ...last, content: (last.content || '') + chunk }]
+    : [...segments, { type, content: chunk }];
 }
 
 const PHASE_LABELS: Record<string, string> = {
@@ -147,9 +75,11 @@ function partitionItems(items: TimelineRenderItem[]): Array<{ type: 'system'; co
 const TimelineBubble: React.FC<{
   items: TimelineRenderItem[];
   isStreaming: boolean;
+  approvals: ToolApprovals;
+  activeTaskId?: string | null;
   activeClarifyId?: string | null;
   onClarifyAnswer?: (answer: string) => void;
-}> = ({ items, isStreaming, activeClarifyId, onClarifyAnswer }) => {
+}> = ({ items, isStreaming, approvals, activeTaskId, activeClarifyId, onClarifyAnswer }) => {
   if (items.length === 0) {
     return isStreaming ? (
       <div className="rounded-2xl border border-border/50 bg-card px-4 py-3">
@@ -173,7 +103,7 @@ const TimelineBubble: React.FC<{
                 return <ThinkingBlock key={`t-${idx}`} content={item.content!} isStreaming={isStreaming} />;
               }
               if (item.type === 'tool_group') {
-                return <ToolCallGroup key={`g-${idx}`} items={item.tools!} isStreaming={isStreaming} />;
+                return <ToolCallGroup key={`g-${idx}`} items={item.tools} isStreaming={isStreaming} approvals={approvals} activeTaskId={activeTaskId} />;
               }
               if (item.type === 'clarify') {
                 // 复用 chat 的 MultiClarifyCard：仅末尾未回复的澄清框可交互，其余置为已回复
@@ -226,6 +156,7 @@ export const TeamExecutionPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const { currentTeam, fetchTeam, executeTeam, isLoading: teamLoading, error: teamError } = useTeamManagement();
 
+  const approvals = useToolApprovals();
   const [goal, setGoal] = useState('');
   const [runState, setRunState] = useState<RunState>('idle');
   const [executionId, setExecutionId] = useState<string | null>(null);
@@ -255,7 +186,11 @@ export const TeamExecutionPage: React.FC = () => {
 
   useEffect(() => { if (id) fetchTeam(id); }, [id, fetchTeam]);
   useEffect(() => {
-    return () => { streamRef.current?.disconnect(); memberStreamsRef.current.forEach((s) => s.disconnect()); };
+    return () => {
+      streamRef.current?.disconnect();
+      memberStreamsRef.current.forEach(stream => stream.disconnect());
+      memberStreamsRef.current.clear();
+    };
   }, []);
   useEffect(() => { logsEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [leaderSegments]);
 
@@ -289,135 +224,45 @@ export const TeamExecutionPage: React.FC = () => {
     ...regularMembers.map((m) => ({ key: m.agent_id, label: m.agent_name || m.agent_id, agentId: m.agent_id, role: 'member' as const })),
   ];
 
-  const currentSegments = activeTab === 'leader'
-    ? leaderSegments
-    : memberStates.get(activeTab)?.segments ?? [];
-
-  // ── Segment mutation helpers ──
-  const pushLeaderSegment = useCallback((seg: TimelineSegment) => {
-    setLeaderSegments((prev) => [...prev, seg]);
-  }, []);
-
-  const appendLeaderText = useCallback((chunk: string) => {
-    setLeaderSegments((prev) => {
-      const last = prev[prev.length - 1];
-      if (last?.type === 'text') {
-        return [...prev.slice(0, -1), { ...last, content: last.content + chunk }];
-      }
-      return [...prev, { type: 'text', content: chunk }];
-    });
-  }, []);
-
-  const appendLeaderThinking = useCallback((chunk: string) => {
-    setLeaderSegments((prev) => {
-      const last = prev[prev.length - 1];
-      if (last?.type === 'thinking') {
-        return [...prev.slice(0, -1), { ...last, content: last.content + chunk }];
-      }
-      return [...prev, { type: 'thinking' as const, content: chunk }];
-    });
-  }, []);
+  const memberTasks = [...memberStates.values()];
+  const liveExecution = runState === 'running' ? executionId : null;
+  const liveMemberId = (task: MemberRunState) =>
+    task.status === 'busy' && task.executionId === liveExecution ? task.taskId : null;
 
   const addLeaderSystem = useCallback((msg: string) => {
     setLeaderSegments((prev) => [...prev, { type: 'system', content: msg }]);
   }, []);
 
-  // ── Member segment helpers ──
-  const pushMemberSegment = useCallback((agentId: string, seg: TimelineSegment) => {
-    setMemberStates((prev) => {
-      const next = new Map(prev);
-      const existing = next.get(agentId) || { agentId, agentName: '', status: 'idle' as const, segments: [] };
-      next.set(agentId, { ...existing, segments: [...existing.segments, seg] });
-      return next;
-    });
-  }, []);
-
-  const appendMemberText = useCallback((agentId: string, chunk: string) => {
-    setMemberStates((prev) => {
-      const next = new Map(prev);
-      const existing = next.get(agentId);
-      if (!existing) return prev;
-      const segs = existing.segments;
-      const last = segs[segs.length - 1];
-      if (last?.type === 'text') {
-        next.set(agentId, { ...existing, segments: [...segs.slice(0, -1), { ...last, content: last.content + chunk }] });
-      } else {
-        next.set(agentId, { ...existing, segments: [...segs, { type: 'text', content: chunk }] });
-      }
-      return next;
-    });
-  }, []);
-
-  const appendMemberThinking = useCallback((agentId: string, chunk: string) => {
-    setMemberStates((prev) => {
-      const next = new Map(prev);
-      const existing = next.get(agentId);
-      if (!existing) return prev;
-      const segs = existing.segments;
-      const last = segs[segs.length - 1];
-      if (last?.type === 'thinking') {
-        next.set(agentId, { ...existing, segments: [...segs.slice(0, -1), { ...last, content: last.content + chunk }] });
-      } else {
-        next.set(agentId, { ...existing, segments: [...segs, { type: 'thinking' as const, content: chunk }] });
-      }
-      return next;
-    });
-  }, []);
-
-  const addMemberSystem = useCallback((agentId: string, msg: string) => {
-    setMemberStates((prev) => {
-      const next = new Map(prev);
-      const existing = next.get(agentId) || { agentId, agentName: '', status: 'idle' as const, segments: [] };
-      next.set(agentId, { ...existing, segments: [...existing.segments, { type: 'system', content: msg }] });
-      return next;
-    });
-  }, []);
-
-  // ── Stream binding ──
-  const bindMemberStream = useCallback((agentId: string, taskId: string) => {
-    memberStreamsRef.current.get(agentId)?.disconnect();
+  const bindMemberStream = useCallback((taskId: string) => {
+    if (memberStreamsRef.current.has(taskId)) return;
     const stream = new AgentEventStream('', taskId);
-    memberStreamsRef.current.set(agentId, stream);
+    memberStreamsRef.current.set(taskId, stream);
 
-    stream.on('tool:call', (payload: any) => {
-      pushMemberSegment(agentId, {
-        type: 'tool', content: payload.toolName || '',
-        toolCallId: payload.toolCallId, toolName: payload.toolName,
-        toolStatus: 'running', toolInput: payload.input || {},
+    function update(change: (member: MemberRunState) => MemberRunState) {
+      setMemberStates(prev => {
+        const existing = prev.get(taskId);
+        return existing ? new Map(prev).set(taskId, change(existing)) : prev;
       });
+    }
+    bindToolEvents(stream, event => update(member => ({
+      ...member, segments: applyToolEvent(member.segments, event, taskId, { resultLimit: 3000 }),
+    })));
+    stream.on('thinking:chunk', data => {
+      if (data.text) update(member => ({ ...member, segments: appendChunk(member.segments, 'thinking', data.text) }));
     });
-    stream.on('tool:result', (payload: any) => {
-      setMemberStates((prev) => {
-        const next = new Map(prev);
-        const existing = next.get(agentId);
-        if (!existing) return prev;
-        const segs = [...existing.segments];
-        for (let i = segs.length - 1; i >= 0; i--) {
-          if (segs[i].type === 'tool' && segs[i].toolStatus === 'running' && (!payload.toolCallId || segs[i].toolCallId === payload.toolCallId)) {
-            segs[i] = { ...segs[i], toolStatus: payload.status === 'success' ? 'success' : 'error', toolResult: (payload.output || '').slice(0, 3000) };
-            break;
-          }
-        }
-        next.set(agentId, { ...existing, segments: segs });
-        return next;
-      });
+    stream.on('llm:chunk', data => {
+      if (data.text) update(member => ({ ...member, segments: appendChunk(member.segments, 'text', data.text) }));
     });
-    stream.on('thinking:chunk', (payload: any) => {
-      if (payload.text) appendMemberThinking(agentId, payload.text);
-    });
-    stream.on('llm:chunk', (payload: any) => {
-      if (payload.text) appendMemberText(agentId, payload.text);
-    });
-    stream.on('task:completed', () => {
-      addMemberSystem(agentId, '✅ 任务执行完成');
-      setMemberStates((prev) => { const next = new Map(prev); const e = next.get(agentId); if (e) next.set(agentId, { ...e, status: 'done' }); return next; });
-    });
-    stream.on('task:failed', (payload: any) => {
-      addMemberSystem(agentId, `❌ 任务失败: ${payload.error || 'Unknown'}`);
-      setMemberStates((prev) => { const next = new Map(prev); const e = next.get(agentId); if (e) next.set(agentId, { ...e, status: 'done' }); return next; });
-    });
+    function finish(content: string) {
+      update(member => ({ ...member, status: 'done', segments: [...member.segments, { type: 'system', content }] }));
+      stream.disconnect();
+      memberStreamsRef.current.delete(taskId);
+    }
+    stream.on('task:completed', data => { if (!data.sub_task_id) finish('✅ 任务执行完成'); });
+    stream.on('task:failed', data => { if (!data.sub_task_id) finish(`❌ 任务失败: ${data.error || 'Unknown'}`); });
+    stream.on('task:cancelled', data => { if (!data.sub_task_id) finish('任务已取消'); });
     stream.connect();
-  }, [pushMemberSegment, appendMemberThinking, appendMemberText, addMemberSystem]);
+  }, []);
 
   // ── localStorage 持久化活跃执行（复用 chat 的刷新恢复模式）──
   const TEAM_EXEC_KEY = 'activeTeamExecution';
@@ -440,41 +285,39 @@ export const TeamExecutionPage: React.FC = () => {
    * 事件处理 → 运行时与刷新后恢复的时序渲染完全一致（后端 SSE 在全新连接时重放全部事件）。
    */
   const bindLeaderStream = useCallback((ls: AgentEventStream, ctx: { execId: string; followUpGoal: string | null }) => {
-    ls.on('tool:call', (p: any) => pushLeaderSegment({ type: 'tool', content: p.toolName || '', toolCallId: p.toolCallId, toolName: p.toolName, toolStatus: 'running', toolInput: p.input || {} }));
-    ls.on('tool:result', (p: any) => {
-      setLeaderSegments((prev) => {
-        const segs = [...prev];
-        for (let i = segs.length - 1; i >= 0; i--) {
-          if (segs[i].type === 'tool' && segs[i].toolStatus === 'running' && (!p.toolCallId || segs[i].toolCallId === p.toolCallId)) {
-            segs[i] = { ...segs[i], toolStatus: p.status === 'success' ? 'success' : 'error', toolResult: (p.output || '').slice(0, 3000) };
-            break;
-          }
-        }
-        return segs;
-      });
+    bindToolEvents(ls, event => {
+      setLeaderSegments(prev => applyToolEvent(prev, event, ctx.execId, { resultLimit: 3000 }));
+    });
+    ls.on('tool:result', (p) => {
       // clarify 工具：标记为活跃澄清框，等待用户在框内回复（而非作为"最终结果"）
       if (p.toolName === 'clarify' && p.status !== 'error') {
         activeClarifyIdRef.current = p.toolCallId || null;
         setActiveClarifyId(p.toolCallId || null);
       }
     });
-    ls.on('thinking:chunk', (p: any) => { if (p.text) appendLeaderThinking(p.text); });
-    ls.on('llm:chunk', (p: any) => { if (p.text) appendLeaderText(p.text); });
+    ls.on('thinking:chunk', (p: any) => { if (p.text) setLeaderSegments(prev => appendChunk(prev, 'thinking', p.text)); });
+    ls.on('llm:chunk', (p: any) => { if (p.text) setLeaderSegments(prev => appendChunk(prev, 'text', p.text)); });
 
-    ls.on('team:task:assigned', (p: any) => {
+    ls.on('team:task:assigned', (p) => {
+      if (!p.task_id) return;
       const mName = regularMembersRef.current.find((m) => m.agent_id === p.agent_id)?.agent_name || p.agent_id;
       addLeaderSystem(`📤 分配任务给 ${mName}:\n${p.description || ''}`);
-      setMemberStates((prev) => {
-        const next = new Map(prev);
-        next.set(p.agent_id, { agentId: p.agent_id, agentName: mName, status: 'busy', taskId: p.task_id, taskDescription: p.description, segments: [{ type: 'system', content: `📥 收到任务:\n${p.description || ''}` }] });
-        return next;
+      setMemberStates(prev => {
+        if (prev.has(p.task_id)) return prev;
+        return new Map(prev).set(p.task_id, {
+          agentId: p.agent_id, taskId: p.task_id, executionId: ctx.execId, status: 'busy',
+          segments: [{ type: 'system', content: `📥 收到任务:\n${p.description || ''}` }],
+        });
       });
-      if (p.task_id) bindMemberStream(p.agent_id, p.task_id);
+      bindMemberStream(p.task_id);
     });
-    ls.on('team:task:reported', (p: any) => {
-      const mName = regularMembersRef.current.find((m) => m.agent_id === p.agent_id)?.agent_name || p.agent_id;
+    ls.on('team:task:reported', p => {
+      const mName = regularMembersRef.current.find(m => m.agent_id === p.agent_id)?.agent_name || p.agent_id;
       addLeaderSystem(`${p.status === 'completed' ? '✅' : '❌'} ${mName} 完成`);
-      setMemberStates((prev) => { const next = new Map(prev); const e = next.get(p.agent_id); if (e) next.set(p.agent_id, { ...e, status: 'done', result: p.result }); return next; });
+      setMemberStates(prev => {
+        const task = prev.get(p.task_id);
+        return task ? new Map(prev).set(p.task_id, { ...task, status: 'done' }) : prev;
+      });
     });
     ls.on('team:task:updated', (p: any) => { addLeaderSystem(`📋 任务列表更新 — ${p.task_count} 项`); });
     ls.on('task:completed', () => { addLeaderSystem('✅ Leader 执行完成'); });
@@ -497,7 +340,7 @@ export const TeamExecutionPage: React.FC = () => {
       addLeaderSystem(`❌ 执行失败: ${p.error}`); setRunState('failed');
       clearActiveExecution();
     });
-  }, [pushLeaderSegment, appendLeaderThinking, appendLeaderText, addLeaderSystem, bindMemberStream, clearActiveExecution]);
+  }, [addLeaderSystem, bindMemberStream, clearActiveExecution]);
 
   // ── 刷新恢复：复用 chat 的 localStorage + SSE replay 模式 ──
   // 后端 SSE 在全新连接时重放该 task 的全部事件，故重连后用同一套 handler 重建 timeline，
@@ -565,6 +408,7 @@ export const TeamExecutionPage: React.FC = () => {
     if (!q || !id || runningRef.current) return;
     runningRef.current = true; setFollowUpInput(''); followUpRef.current = '';
     activeClarifyIdRef.current = null; setActiveClarifyId(null);
+    setExecutionId(null);
     setIsFollowUpRunning(true); setRunState('running'); setIsStreamingLeader(true);
     addLeaderSystem(`💬 追问: ${q}`);
 
@@ -588,8 +432,9 @@ export const TeamExecutionPage: React.FC = () => {
   }, [handleFollowUp]);
 
   // ── Render ──
-  const timelineItems = useMemo(() => buildTimeline(currentSegments), [currentSegments]);
-  const showStreaming = activeTab === 'leader' ? isStreamingLeader : false;
+  const leaderItems = useMemo(() => buildTimeline(leaderSegments, true), [leaderSegments]);
+  const visibleTasks = memberTasks.filter(task => task.agentId === activeTab);
+  const showStreaming = activeTab === 'leader' && isStreamingLeader;
 
   return (
     <div className="flex h-screen flex-col">
@@ -627,9 +472,19 @@ export const TeamExecutionPage: React.FC = () => {
           <div className="flex border-b bg-card/50 px-2">
             {allTabs.map((tab) => {
               const isActive = activeTab === tab.key;
-              const memberState = tab.key !== 'leader' ? memberStates.get(tab.key) : null;
-              const dotColor = tab.role === 'leader' ? (runState === 'completed' ? 'bg-emerald-400' : runState === 'running' ? 'bg-primary animate-pulse' : 'bg-muted-foreground/30') : memberState?.status === 'done' ? 'bg-emerald-400' : memberState?.status === 'busy' ? 'bg-primary animate-pulse' : 'bg-muted-foreground/30';
-              return <button key={tab.key} type="button" className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm transition-colors ${isActive ? 'border-primary text-primary font-medium' : 'border-transparent text-muted-foreground hover:text-foreground'}`} onClick={() => setActiveTab(tab.key)}><span className={`inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}`} />{tab.label}</button>;
+              const tasks = memberTasks.filter(task => task.agentId === tab.agentId);
+              const isLeader = tab.role === 'leader';
+              const busy = isLeader ? runState === 'running' : tasks.some(task => !!liveMemberId(task));
+              const done = isLeader ? runState === 'completed' : tasks.length > 0 && tasks.every(task => task.status === 'done');
+              const pending = isLeader ? hasPendingApproval(leaderSegments, liveExecution, approvals)
+                : tasks.some(task => hasPendingApproval(task.segments, liveMemberId(task), approvals));
+              const dotColor = busy ? 'bg-primary animate-pulse' : done ? 'bg-emerald-400' : 'bg-muted-foreground/30';
+              return (
+                <button key={tab.key} type="button" className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm transition-colors ${isActive ? 'border-primary text-primary font-medium' : 'border-transparent text-muted-foreground hover:text-foreground'}`} onClick={() => setActiveTab(tab.key)}>
+                  <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                  {tab.label}{pending && <span>待确认</span>}
+                </button>
+              );
             })}
             <button type="button" onClick={() => setSidebarOpen((v) => !v)} className="ml-auto flex items-center gap-1.5 border-b-2 border-transparent px-4 py-2.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
               <span className="text-xs">文件</span>
@@ -642,15 +497,16 @@ export const TeamExecutionPage: React.FC = () => {
             <div className="flex flex-1 flex-col overflow-hidden">
               <div className="flex-1 overflow-y-scroll px-4 py-6">
                 <div className="mx-auto max-w-3xl">
-                  {timelineItems.length === 0 && !showStreaming && (
+                  {(activeTab === 'leader' ? leaderItems.length === 0 : visibleTasks.length === 0) && !showStreaming && (
                     <div className="py-20 text-center text-muted-foreground/50"><p className="text-sm">等待执行开始...</p></div>
                   )}
-                  <TimelineBubble
-                    items={timelineItems}
-                    isStreaming={showStreaming}
-                    activeClarifyId={activeTab === 'leader' ? activeClarifyId : undefined}
-                    onClarifyAnswer={activeTab === 'leader' ? handleClarifyAnswer : undefined}
-                  />
+                  {activeTab === 'leader' ? (
+                    <TimelineBubble items={leaderItems} isStreaming={showStreaming} approvals={approvals}
+                      activeTaskId={liveExecution} activeClarifyId={activeClarifyId} onClarifyAnswer={handleClarifyAnswer} />
+                  ) : visibleTasks.map(task => (
+                    <TimelineBubble key={task.taskId} items={buildTimeline(task.segments, true)}
+                      isStreaming={false} approvals={approvals} activeTaskId={liveMemberId(task)} />
+                  ))}
                   <div ref={logsEndRef} />
                 </div>
               </div>

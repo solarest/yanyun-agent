@@ -16,7 +16,7 @@ before(async () => {
   router = await vite.ssrLoadModule('react-router-dom');
   for (const [path, name] of Object.entries({
     '/agents': 'AgentManagementPage', '/agents/new': 'AgentEditPage',
-    '/teams': 'TeamManagementPage', '/teams/:id': 'TeamDetailPage',
+    '/teams': 'TeamManagementPage', '/teams/:id': 'TeamDetailPage', '/teams/:id/execute': 'TeamExecutionPage',
   })) {
     pages[path] = (await vite.ssrLoadModule(`/src/presentation/pages/${name}.tsx`))[name];
   }
@@ -139,4 +139,75 @@ test('API 错误兼容纯文本、旧 Skill 响应与无响应的网络异常', 
     [null, '操作失败'],
   ]) assert.equal(apiErrorMessage(error, '操作失败'), expected);
   assert.equal(apiErrorMessage(Error('offline'), '操作失败', { showClientMessage: true }), 'offline');
+});
+
+test('团队组长和成员在各自的事件流审批，切换标签保留回执', async (t) => {
+  const sources = [];
+  class Source extends EventTarget {
+    constructor(url) { super(); this.url = url; sources.push(this); }
+    close() {}
+  }
+  t.mock.method(teamApi, 'get', async () => ({
+    id: 'unit', name: 'Unit', members: [
+      { agent_id: 'leader-agent', agent_name: '组长', role: 'leader' },
+      { agent_id: 'member-agent', agent_name: '成员', role: 'member' },
+    ],
+  }));
+  let finishFollowUp;
+  t.mock.method(teamApi, 'execute', async (_id, { goal }) => {
+    if (goal === '核对备注') return { execution_id: 'leader-task', session_id: 'session' };
+    return new Promise(resolve => { finishFollowUp = resolve; });
+  });
+  const { apiClient } = await vite.ssrLoadModule('/src/infrastructure/api/client.ts');
+  const post = t.mock.method(apiClient, 'post', async () => ({ status: 200 }));
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Source });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'EventSource', original);
+    else delete globalThis.EventSource;
+  });
+  const root = await mount(t, '/teams/unit/execute');
+  const byLabel = label => root.find(node => node.type === 'button' && node.children.includes(label));
+  const click = label => act(async () => byLabel(label).props.onClick());
+  const goal = root.findByType('textarea');
+  await act(async () => goal.props.onChange({ target: { value: '核对备注' } }));
+  await click('开始执行');
+  let serial = 0;
+  async function emit(source, name, data) {
+    await act(async () => source.dispatchEvent(new MessageEvent(name.replaceAll(':', '-'), {
+      data: JSON.stringify({ id: String(++serial), event_type: name, data }),
+    })));
+  }
+  const leader = sources[0];
+  await emit(leader, 'team:task:assigned', { agent_id: 'member-agent', task_id: 'member-task', description: '核对备注' });
+  const member = sources[1];
+  assert.deepEqual(sources.map(s => s.url), ['/api/tasks/leader-task/stream', '/api/tasks/member-task/stream']);
+  for (const [source, taskId] of [[leader, 'leader-task'], [member, 'member-task']]) {
+    await emit(source, 'tool:confirmation_required', { taskId, toolCallId: 'shared', command: taskId, riskReason: '需要本人确认' });
+  }
+  await click('拒绝');
+  // 同一成员的第二次分配可以在第一项待确认时先抵达，服务端按成员排队。
+  await emit(leader, 'team:task:assigned', { agent_id: 'member-agent', task_id: 'next-task', description: '第二份备注' });
+  const queued = sources[2];
+  await click('成员');
+  assert.equal(byLabel('拒绝').props.disabled, false);
+  await click('拒绝');
+  await emit(member, 'task:completed', { taskId: 'member-task' });
+  await emit(queued, 'tool:confirmation_required', { taskId: 'next-task', toolCallId: 'shared', command: '第二份', riskReason: '需要本人确认' });
+  await emit(leader, 'team:task:reported', { agent_id: 'member-agent', task_id: 'member-task', status: 'completed' });
+  assert.equal(byLabel('拒绝').props.disabled, false);
+  await click('拒绝');
+  await click('组长');
+  assert.ok(root.find(node => node.type === 'span' && node.children.join('') === '已确认：拒绝'));
+  assert.deepEqual(post.mock.calls.map(c => c.arguments), ['leader-task', 'member-task', 'next-task'].map(id =>
+    [`/tasks/${id}/approvals`, { toolCallId: 'shared', decision: 'deny', sub_task_id: id }]));
+  await emit(leader, 'tool:confirmation_required', { taskId: 'leader-task', toolCallId: 'old', command: '旧备注' });
+  await emit(leader, 'team:execution:completed', { taskId: 'leader-task', result: '已结束' });
+  assert.equal(byLabel('拒绝').props.disabled, true);
+  const followUp = root.findByProps({ placeholder: '继续追问...' });
+  await act(async () => followUp.props.onChange({ target: { value: '另一份备注', style: {}, scrollHeight: 20 } }));
+  act(() => { byLabel('发送').props.onClick(); });
+  assert.equal(byLabel('拒绝').props.disabled, true);
+  await act(async () => finishFollowUp({ execution_id: 'follow-up', session_id: 'session' }));
+  assert.equal(byLabel('拒绝').props.disabled, true);
 });

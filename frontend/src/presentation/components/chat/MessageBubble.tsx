@@ -4,17 +4,20 @@
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { SessionMessage, MessageSegment } from '@domain/entities/session';
-import { ClarifyCard } from './ClarifyCard';
+import type { SessionMessage } from '@domain/entities/session';
 import { CommandConfirmCard } from './CommandConfirmCard';
+import { ClarifyCard } from './ClarifyCard';
+import type { ToolApprovals } from '@application/services/useToolApprovals';
 import { MultiClarifyCard, parseAllClarifyPrompts } from './MultiClarifyCard';
 import { ToolCallGroup } from './ToolCallGroup';
 import { ThinkingBlock } from './ThinkingBlock';
-import { approvalApi } from '@infrastructure/api/approvals';
+import { buildTimeline, hasPendingApproval, type ToolTimelineItem } from './toolTimeline';
 
 interface MessageBubbleProps {
   message: SessionMessage;
+  approvals: ToolApprovals;
   embeddedSubAgents?: SessionMessage[];
+  activeTaskId?: string | null;
   clarifyDisabled?: boolean;
   onClarifyAnswer?: (answer: string) => void;
 }
@@ -25,17 +28,6 @@ const isSpecialTool = (toolName: string): boolean => SPECIAL_TOOL_NAMES.has(tool
 
 type VisibleToolCall = SessionMessage['tool_calls'][number];
 type VisibleToolResult = SessionMessage['tool_results'][number];
-
-interface ToolTimelineItem {
-  key: string;
-  name: string;
-  status: string;
-  result?: string;
-  input?: Record<string, unknown>;
-  args?: Record<string, unknown>;
-  /** 仅 awaiting_confirmation：危险命令风险原因 */
-  riskReason?: string;
-}
 
 const buildToolTimeline = (
   calls: VisibleToolCall[],
@@ -84,11 +76,25 @@ const buildToolTimeline = (
   return items;
 };
 
-interface EmbeddedSubAgentListProps {
-  messages: SessionMessage[];
+function SavedApprovalReceipts({ message, approvals }: { message: SessionMessage; approvals: ToolApprovals }) {
+  if (message.role !== 'assistant' || message.status === 'streaming') return null;
+  return <>{approvals.receiptsFor(message.task_id).map(receipt => {
+    const card = receipt.card;
+    const visible = message.segments?.some(segment => segment.approval &&
+      approvals.get(segment.approval) === receipt);
+    if (visible) return null;
+    return <CommandConfirmCard key={card.toolCallId} command={card.command} riskReason={card.riskReason}
+      submitting={!!receipt.submitting} decision={receipt.decision} timestamp={message.created_at} />;
+  })}</>;
 }
 
-const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages }) => {
+interface EmbeddedSubAgentListProps {
+  messages: SessionMessage[];
+  approvals: ToolApprovals;
+  activeTaskId?: string | null;
+}
+
+const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages, approvals, activeTaskId }) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
   if (messages.length === 0) return null;
@@ -116,10 +122,14 @@ const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages })
           const isError = subMessage.status === 'error';
           const isStreaming = subMessage.status === 'streaming';
           const dotColor = isStreaming ? 'bg-blue-500' : isError ? 'bg-destructive' : 'bg-emerald-500';
-          const toolTimeline = buildToolTimeline(
-            subMessage.tool_calls.filter((tc) => !isSpecialTool(tc.name)),
-            subMessage.tool_results.filter((result) => !isSpecialTool(result.tool_name)),
-          );
+          const tools = subMessage.segments?.filter(s => s.type === 'tool' && !isSpecialTool(s.content || ''));
+          const toolTimeline = tools?.length
+            ? buildTimeline(tools).flatMap(item => item.type === 'tool_group' ? item.tools : [])
+            : buildToolTimeline(
+                subMessage.tool_calls.filter(call => !isSpecialTool(call.name)),
+                subMessage.tool_results.filter(result => !isSpecialTool(result.tool_name)),
+              );
+          const pending = isStreaming && hasPendingApproval(tools ?? [], activeTaskId, approvals);
           const title = subMessage.meta?.title || 'Sub-agent';
 
           return (
@@ -133,6 +143,7 @@ const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages })
                 <span className="min-w-0 flex-1 truncate">
                   Sub-agent · {title}
                 </span>
+                {pending && <span>待确认</span>}
                 <span className={`w-2 h-2 rounded-full shrink-0 ring-2 ring-background ${dotColor}`} />
                 <svg
                   className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
@@ -152,6 +163,9 @@ const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages })
                     <ToolCallGroup
                       items={toolTimeline}
                       isStreaming={isStreaming}
+                      approvals={approvals}
+                      activeTaskId={isStreaming ? activeTaskId : null}
+                      timestamp={subMessage.created_at}
                     />
                   )}
                   {subMessage.content.trim() && (
@@ -161,6 +175,7 @@ const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages })
                       </ReactMarkdown>
                     </div>
                   )}
+                  <SavedApprovalReceipts message={subMessage} approvals={approvals} />
                   {isError && subMessage.error && (
                     <div className="text-xs text-destructive">
                       {subMessage.error}
@@ -175,72 +190,6 @@ const EmbeddedSubAgentList: React.FC<EmbeddedSubAgentListProps> = ({ messages })
     </div>
   );
 };
-
-// ── 时间线片段工具函数 ──────────────────────────────────────
-
-/** 将 segments 转换为可渲染的时间线项，连续 tool 片段自动合并为 ToolCallGroup */
-interface TimelineRenderItem {
-  type: 'thinking' | 'text' | 'tool_group';
-  /** thinking/text: 文本内容 */
-  content?: string;
-  /** tool_group: 工具列表 */
-  tools?: ToolTimelineItem[];
-}
-
-function buildTimelineFromSegments(
-  segments: MessageSegment[],
-): TimelineRenderItem[] {
-  const items: TimelineRenderItem[] = [];
-
-  for (const seg of segments) {
-    if (seg.type === 'tool') {
-      const lastItem = items[items.length - 1];
-      if (lastItem && lastItem.type === 'tool_group') {
-        // 追加到上一个工具组
-        lastItem.tools!.push({
-          key: seg.toolCallId || seg.content || '',
-          name: seg.content || '',
-          status: seg.toolStatus || 'running',
-          result: seg.toolResult,
-          input: seg.toolInput,
-          riskReason: seg.riskReason,
-        });
-      } else {
-        // 新建工具组
-        items.push({
-          type: 'tool_group',
-          tools: [{
-            key: seg.toolCallId || seg.content || '',
-            name: seg.content || '',
-            status: seg.toolStatus || 'running',
-            result: seg.toolResult,
-            input: seg.toolInput,
-            riskReason: seg.riskReason,
-          }],
-        });
-      }
-    } else if (seg.type === 'thinking') {
-      const lastItem = items[items.length - 1];
-      if (lastItem?.type === 'thinking') {
-        // 合并连续 thinking 片段
-        lastItem.content = (lastItem.content || '') + (seg.content || '');
-      } else {
-        items.push({ type: 'thinking', content: seg.content || '' });
-      }
-    } else {
-      // text segment
-      const lastItem = items[items.length - 1];
-      if (lastItem?.type === 'text') {
-        // 合并连续 text 片段
-        lastItem.content = (lastItem.content || '') + (seg.content || '');
-      } else {
-        items.push({ type: 'text', content: seg.content || '' });
-      }
-    }
-  }
-
-  return items;
-}
 
 /** 头像组件 — 替代时间线圆点 */
 const Avatar: React.FC<{ variant: 'user' | 'assistant' | 'error' }> = ({ variant }) => {
@@ -269,13 +218,12 @@ const Avatar: React.FC<{ variant: 'user' | 'assistant' | 'error' }> = ({ variant
 export const MessageBubble: React.FC<MessageBubbleProps> = ({
   message,
   embeddedSubAgents = [],
+  activeTaskId,
+  approvals,
   clarifyDisabled = false,
   onClarifyAnswer,
 }) => {
   const [clarifySubmitted, setClarifySubmitted] = useState(false);
-  const [confirmSubmitted, setConfirmSubmitted] = useState<Set<string>>(
-    () => new Set(),
-  );
   const [isSubAgentExpanded, setIsSubAgentExpanded] = useState(false);
   const isUser = message.role === 'user';
   const isError = message.status === 'error';
@@ -303,12 +251,16 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
       : 'Sub-agent'
     : null;
   const showSubAgentBody = !isSubAgent || isSubAgentExpanded;
-  const subAgentStatusLabel = isStreaming ? '运行中' : isError ? '失败' : '完成';
+  const subAgentStatusLabel = isStreaming && hasPendingApproval(message.segments ?? [], activeTaskId, approvals)
+    ? '待确认' : isStreaming ? '运行中' : isError ? '失败' : '完成';
 
   const timestamp = (
-    <div className="mt-1.5 pl-1 text-[10px] text-muted-foreground/50">
-      {new Date(message.created_at).toLocaleTimeString()}
-    </div>
+    <>
+      <SavedApprovalReceipts message={message} approvals={approvals} />
+      <div className="mt-1.5 pl-1 text-[10px] text-muted-foreground/50">
+        {new Date(message.created_at).toLocaleTimeString()}
+      </div>
+    </>
   );
 
   const cardBorder = isUser
@@ -395,7 +347,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           )}
 
           {!isUser && !isSubAgent && embeddedSubAgents.length > 0 && (
-            <EmbeddedSubAgentList messages={embeddedSubAgents} />
+            <EmbeddedSubAgentList messages={embeddedSubAgents} approvals={approvals} activeTaskId={activeTaskId} />
           )}
 
           {/* ── 时间线渲染：segments 可用时按实际事件顺序渲染，否则回退为旧布局 ── */}
@@ -405,7 +357,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
             // 有 segments 时：按时间线顺序渲染
             if (hasSegments) {
-              const timeline = buildTimelineFromSegments(segments!);
+              const timeline = buildTimeline(segments);
               return (
                 <div className="space-y-1.5">
                   {timeline.map((item, idx) => {
@@ -419,39 +371,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       );
                     }
                     if (item.type === 'tool_group') {
-                      const awaiting = item
-                        .tools!.filter((t) => t.status === 'awaiting_confirmation');
-                      const rest = item
-                        .tools!.filter((t) => t.status !== 'awaiting_confirmation');
-                      return (
-                        <React.Fragment key={`tools-${idx}`}>
-                          {rest.length > 0 && (
-                            <ToolCallGroup
-                              items={rest}
-                              isStreaming={isStreaming}
-                            />
-                          )}
-                          {awaiting.map((t) => (
-                            <CommandConfirmCard
-                              key={`confirm-${t.key}`}
-                              command={String(t.input?.command ?? '')}
-                              riskReason={t.riskReason}
-                              submitted={confirmSubmitted.has(t.key)}
-                              timestamp={message.created_at}
-                              onDecision={async (decision) => {
-                                await approvalApi.postApproval(
-                                  message.task_id || '',
-                                  t.key,
-                                  decision,
-                                );
-                                setConfirmSubmitted(
-                                  (prev) => new Set(prev).add(t.key),
-                                );
-                              }}
-                            />
-                          ))}
-                        </React.Fragment>
-                      );
+                      return <ToolCallGroup
+                        key={`tools-${idx}`}
+                        items={item.tools}
+                        isStreaming={isStreaming}
+                        approvals={approvals}
+                        activeTaskId={isStreaming ? activeTaskId : null}
+                        timestamp={message.created_at}
+                      />;
                     }
                     if (item.type === 'text') {
                       const textContent = item.content || '';
@@ -519,6 +446,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     <ToolCallGroup
                       items={toolTimeline}
                       isStreaming={isStreaming}
+                      approvals={approvals}
+                      activeTaskId={isStreaming ? activeTaskId : null}
+                      timestamp={message.created_at}
                     />
                   </div>
                 )}

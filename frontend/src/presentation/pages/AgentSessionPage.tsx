@@ -50,6 +50,7 @@ export const AgentSessionPage: React.FC = () => {
     isReplaying,
     currentPhase,
     currentTask,
+    currentTaskId,
     error: chatError,
     sendMessage,
     cancelExecution,
@@ -166,7 +167,9 @@ export const AgentSessionPage: React.FC = () => {
 
         {/* 消息列表 */}
         <MessageList
+          key={currentSession?.id}
           messages={messages}
+          activeTaskId={currentTaskId}
           isStreaming={isStreaming}
           onClarifyAnswer={handleSendMessage}
         />

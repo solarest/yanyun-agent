@@ -5,12 +5,14 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { SessionMessage } from '@domain/entities/session';
+import { useToolApprovals } from '@application/services/useToolApprovals';
 import { MessageBubble } from './MessageBubble';
 import { parseAllClarifyPrompts } from './MultiClarifyCard';
 
 interface MessageListProps {
   messages: SessionMessage[];
   isStreaming: boolean;
+  activeTaskId?: string | null;
   onClarifyAnswer?: (answer: string) => void;
 }
 
@@ -24,9 +26,11 @@ const isSubAgentMessage = (message: SessionMessage): boolean =>
 
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
+  activeTaskId,
   isStreaming,
   onClarifyAnswer,
 }) => {
+  const approvals = useToolApprovals();
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -103,6 +107,8 @@ export const MessageList: React.FC<MessageListProps> = ({
           <MessageBubble
             key={msg.id}
             message={msg}
+            activeTaskId={activeTaskId}
+            approvals={approvals}
             embeddedSubAgents={embeddedSubAgents}
             clarifyDisabled={msg.id !== activeClarifyMessageId}
             onClarifyAnswer={
