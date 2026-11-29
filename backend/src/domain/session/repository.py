@@ -1,6 +1,7 @@
 """领域层 - Session Repository 接口"""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import List, Optional
 
 from src.domain.session.entity import Session
@@ -55,6 +56,22 @@ class ISessionMessageRepository(ABC):
     ) -> SessionMessage:
         """Atomically store a deferred task turn, returning its persisted assistant."""
         ...
+
+    async def save_assistant(self, assistant: SessionMessage) -> SessionMessage:
+        """Save a terminal reply when there is no deferred user message."""
+        return await self.add(assistant)
+
+    async def save_reply_with_artifacts(
+        self, user: SessionMessage | None, assistant: SessionMessage, write_artifacts: Callable[[], None],
+    ) -> SessionMessage:
+        """Publish this candidate's files only if its assistant owns the stored reply."""
+        if user is not None:
+            saved = await self.save_turn(user, assistant)
+        else:
+            saved = await self.save_assistant(assistant)
+        if saved.id == assistant.id:
+            write_artifacts()
+        return saved
 
     @abstractmethod
     async def update(self, message: SessionMessage) -> SessionMessage:

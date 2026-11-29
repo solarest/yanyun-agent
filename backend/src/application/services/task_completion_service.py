@@ -4,7 +4,10 @@
 """
 
 import logging
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from src.domain.aggregates.session.session_message import (
@@ -30,6 +33,29 @@ from src.domain.services.tool_output_limits import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _copy_terminal(source: Task, target: Task) -> None:
+    target.status = source.status
+    target.result = source.result
+    target.error = source.error
+    target.current_turn = source.current_turn
+    target.completed_at = source.completed_at
+
+
+@asynccontextmanager
+async def _pending_completion(task, tasks, messages=None, sessions=None):
+    scope = (
+        tasks.completion_scope(task.id, messages, sessions)
+        if isinstance(tasks, ITaskRepository)
+        else nullcontext((None, tasks, messages, sessions))
+    )
+    async with scope as (current, tasks, messages, sessions):
+        if current and current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+            _copy_terminal(current, task)
+            yield None
+        else:
+            yield current or task, tasks, messages, sessions
 
 
 class TaskCompletionService:
@@ -82,10 +108,59 @@ class TaskCompletionService:
             persist_session_messages: 是否持久化会话消息（sub-agent 模式为 False）
             task_dir: 本地文件存储目录（可选，用于读取延迟写入的用户消息）
         """
+        async with _pending_completion(task, self.task_repo, self.message_repo, self.session_repo) as repos:
+            if repos is None:
+                return
+            active, tasks, messages, sessions = repos
+            pending = replace(active)
+            writer = self.with_repositories(messages, tasks, sessions)
+            assistant_msg = await writer._persist_result(
+                pending, session_id, result, persist_session_messages, task_dir,
+            )
+        if self.task_repo:
+            _copy_terminal(pending, task)
+
+        if event_emitter:
+            await event_emitter.emit_phase_changed(
+                task.id,
+                "failed" if pending.status is TaskStatus.FAILED else "complete",
+                result.get("phase", "thinking"),
+                pending.current_turn,
+            )
+            if assistant_msg is not None:
+                await event_emitter.emit(
+                    task.id,
+                    AgentEventType.SESSION_MESSAGE_SAVED,
+                    self._build_message_event_payload(assistant_msg),
+                )
+            if pending.status is TaskStatus.FAILED:
+                await event_emitter.emit(task.id, AgentEventType.TASK_FAILED, {"error": pending.error})
+            else:
+                await event_emitter.emit(task.id, AgentEventType.TASK_COMPLETED, {"result": pending.result})
+
+            if self.event_publisher:
+                notification = (
+                    TaskFailed(task_id=task.id, error=pending.error, failed_at=pending.completed_at)
+                    if pending.status is TaskStatus.FAILED
+                    else TaskCompleted(
+                        task_id=task.id, result=pending.result or "", completed_at=pending.completed_at,
+                    )
+                )
+                try:
+                    await self.event_publisher.publish(notification)
+                except Exception:
+                    # The task and its public terminal event have already been committed.
+                    logger.exception("Failed to publish terminal notification for task %s", task.id)
+
+    async def _persist_result(
+        self, task: Task, session_id: str, result: Dict[str, Any],
+        persist_session_messages: bool, task_dir: Path | None,
+    ) -> SessionMessage | None:
         final_result = result.get("final_result")
         error = result.get("error")
+        failed = bool(error)
+        completed_at = None
         final_turn = result.get("current_turn", task.current_turn)
-        previous_phase = result.get("phase", "thinking")
 
         all_tool_calls = []
         all_tool_results = []
@@ -115,6 +190,7 @@ class TaskCompletionService:
         # - clarify 的输出作为 assistant 正文呈现给用户，不进入 tool_results
         # - 其他工具正常收集到 all_tool_results
         clarify_outputs: list[str] = []
+        full_outputs: dict[str, str] = {}
         for tool_call_id, tool_result in (result.get("tool_results") or {}).items():
             output = MessageContentService.extract_tool_output(tool_result)
             if tool_result.get("tool_name") == "clarify":
@@ -132,7 +208,7 @@ class TaskCompletionService:
                 and task_dir is not None
             ):
                 file_ref = f"tool_results/{tool_call_id}.txt"
-                self._file_storage.write_tool_result_file(task_dir, tool_call_id, output)
+                full_outputs[tool_call_id] = output
             else:
                 file_ref = None
 
@@ -147,6 +223,10 @@ class TaskCompletionService:
                        if "full_result_ref" in db_result else {}),
                 }
             )
+
+        def write_full_outputs() -> None:
+            for call_id, content in full_outputs.items():
+                self._file_storage.write_tool_result_file(task_dir, call_id, content)
 
         # 计算 assistant 正文：
         # 1. 如果有 clarify 输出，直接使用 clarify 输出
@@ -205,56 +285,44 @@ class TaskCompletionService:
                 status=MessageStatus.ERROR if error else MessageStatus.COMPLETED,
                 error=error,
             )
-            if user_msg is not None:
-                assistant_msg = await self.message_repo.save_turn(user_msg, assistant_msg)
+            proposed_id = assistant_msg.id
+            if isinstance(self.message_repo, ISessionMessageRepository):
+                assistant_msg = await self.message_repo.save_reply_with_artifacts(
+                    user_msg, assistant_msg, write_full_outputs,
+                )
             else:
-                assistant_msg = await self.message_repo.add(assistant_msg)
+                if user_msg is not None:
+                    assistant_msg = await self.message_repo.save_turn(user_msg, assistant_msg)
+                else:
+                    assistant_msg = await self.message_repo.add(assistant_msg)
+                if assistant_msg.id == proposed_id:
+                    write_full_outputs()
+            if assistant_msg.id != proposed_id:
+                # An older writer may have committed the reply before it updated the task.
+                assistant_content = assistant_msg.content
+                terminal_result = assistant_content
+                failed = assistant_msg.status is MessageStatus.ERROR
+                error = (assistant_msg.error or assistant_content) if failed else None
+                completed_at = assistant_msg.created_at
+                final_turn = task.current_turn
+        else:
+            write_full_outputs()
 
+        task.status = TaskStatus.FAILED if failed else TaskStatus.COMPLETED
+        task.current_turn = final_turn
+        task.completed_at = completed_at or datetime.now()
+        task.result = None if failed else terminal_result
+        task.error = error
         if self.task_repo:
-            task.status = TaskStatus.FAILED if error else TaskStatus.COMPLETED
-            task.current_turn = final_turn
-            task.completed_at = datetime.now()
-            task.result = None if error else terminal_result
-            task.error = error
             await self.task_repo.update(task)
 
         if persist_session_messages and self.session_repo:
             session = await self.session_repo.get_by_id(session_id)
             if session:
-                session.update_metadata(assistant_content)
+                session.update_metadata(assistant_content, message_time=completed_at)
                 await self.session_repo.update(session)
 
-        if event_emitter:
-            await event_emitter.emit_phase_changed(
-                task.id,
-                "failed" if error else "complete",
-                previous_phase,
-                final_turn,
-            )
-            if assistant_msg is not None:
-                await event_emitter.emit(
-                    task.id,
-                    AgentEventType.SESSION_MESSAGE_SAVED,
-                    self._build_message_event_payload(assistant_msg),
-                )
-            if error:
-                await event_emitter.emit(task.id, AgentEventType.TASK_FAILED, {"error": error})
-            else:
-                await event_emitter.emit(task.id, AgentEventType.TASK_COMPLETED, {"result": terminal_result})
-
-            if self.event_publisher:
-                notification = (
-                    TaskFailed(task_id=task.id, error=error, failed_at=task.completed_at)
-                    if error
-                    else TaskCompleted(
-                        task_id=task.id, result=terminal_result or "", completed_at=task.completed_at,
-                    )
-                )
-                try:
-                    await self.event_publisher.publish(notification)
-                except Exception:
-                    # The task and its public terminal event have already been committed.
-                    logger.exception("Failed to publish terminal notification for task %s", task.id)
+        return assistant_msg
 
     @staticmethod
     def _build_message_event_payload(message: SessionMessage) -> Dict[str, Any]:
@@ -385,16 +453,28 @@ class TaskCompletionService:
         return segments
 
 
+async def _finish_interruption(task_repo, task: Task, status: TaskStatus, error: str) -> bool:
+    async with _pending_completion(task, task_repo) as repos:
+        if repos is None:
+            return False
+        active, tasks, _, _ = repos
+        if tasks:
+            active.status = status
+            active.completed_at = datetime.now()
+            active.error = error
+            await tasks.update(active)
+    if tasks:
+        _copy_terminal(active, task)
+    return True
+
+
 async def cancel_execution(
     task_repo: Optional[ITaskRepository], task: Task, event_emitter: Optional[IEventEmitter],
 ) -> None:
     """处理 agent loop 取消"""
     logger.info("Agent loop cancelled for task %s", task.id)
-    if task_repo:
-        task.status = TaskStatus.CANCELLED
-        task.completed_at = datetime.now()
-        task.error = "cancelled"
-        await task_repo.update(task)
+    if not await _finish_interruption(task_repo, task, TaskStatus.CANCELLED, "cancelled"):
+        return
     if event_emitter:
         await event_emitter.emit_phase_changed(
             task.id,
@@ -412,18 +492,12 @@ async def fail_execution(
 ) -> None:
     """处理 agent loop 失败"""
     logger.exception("Agent loop failed for task %s: %s", task.id, error)
-    if task_repo:
-        try:
-            task.status = TaskStatus.FAILED
-            task.completed_at = datetime.now()
-            task.error = str(error)
-            await task_repo.update(task)
-        except Exception:
-            # DB 写入失败（如 session 处于 rollback 状态）不能吞掉终止事件，
-            # 否则前端会一直停留在"思考中"且无法继续对话
-            logger.exception(
-                "Failed to persist FAILED status for task %s", task.id
-            )
+    try:
+        if not await _finish_interruption(task_repo, task, TaskStatus.FAILED, str(error)):
+            return
+    except Exception:
+        # A storage failure must still release a client waiting on this live run.
+        logger.exception("Failed to persist FAILED status for task %s", task.id)
     if event_emitter:
         await event_emitter.emit_phase_changed(
             task.id,

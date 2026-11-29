@@ -27,11 +27,13 @@ class Session(Entity):
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime | None = None
 
-    def update_metadata(self, content: str) -> None:
-        """更新会话元数据（消息计数和预览）"""
+    def update_metadata(self, content: str, *, message_time: datetime | None = None) -> None:
+        """Count this message, preserving a later visible preview during history recovery."""
         self.message_count += 1
+        if message_time is not None and self.updated_at is not None and message_time < self.updated_at:
+            return
         self.last_message_preview = content[:100] if content else ""
-        self.updated_at = datetime.now()
+        self.updated_at = message_time or datetime.now()
 
     def auto_title(self, first_message: str) -> None:
         """从首条消息自动生成标题"""

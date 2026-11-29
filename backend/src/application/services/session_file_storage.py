@@ -137,11 +137,12 @@ class SessionFileStorage:
         )
 
     def read_user_msg(self, task_dir: Path) -> dict | None:
-        """Read user message from user_msg.json. Returns None if missing."""
+        """Read the deferred user message. Missing and blank files have no user record."""
         path = task_dir / "user_msg.json"
         if not path.exists():
             return None
-        return json.loads(path.read_text())
+        contents = path.read_text()
+        return json.loads(contents) if contents.strip() else None
 
     # ── checkpoints ──────────────────────────────────────────────────
 

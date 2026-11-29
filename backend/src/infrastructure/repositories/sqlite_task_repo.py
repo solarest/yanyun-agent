@@ -1,12 +1,15 @@
 """基础设施层 - TaskRepository SQLite 实现"""
 
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import false, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.domain.task import CostTracker, ITaskRepository, Task, TaskConfig, TaskStatus
 from src.infrastructure.database.models.agent_model import TaskModel
+from src.infrastructure.repositories.sqlite_session_message_repo import SQLiteSessionMessageRepository
+from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
 
 
 class SQLiteTaskRepository(ITaskRepository):
@@ -14,6 +17,36 @@ class SQLiteTaskRepository(ITaskRepository):
 
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    @asynccontextmanager
+    async def completion_scope(self, task_id, messages, sessions):
+        # Keep independently supplied stores on their own ports.
+        if any(
+            repo is not None and (not isinstance(repo, kind) or repo.session is not self.session)
+            for repo, kind in ((messages, SQLiteSessionMessageRepository), (sessions, SQLiteSessionRepository))
+        ):
+            async with super().completion_scope(task_id, messages, sessions) as repositories:
+                yield repositories
+            return
+
+        try:
+            connection = await self.session.connection()
+            # Zero-row DML obtains SQLite's writer lock before reading the task, including
+            # in sqlite3 legacy transaction mode. No row or update trigger is touched.
+            await connection.execute(update(TaskModel).where(false()).values(status=TaskModel.status))
+            # The usual repository commits release savepoints inside this write transaction.
+            # Only the owning session publishes its combined changes to other connections.
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as db:
+                tasks = SQLiteTaskRepository(db)
+                yield (
+                    await tasks.get_by_id(task_id), tasks,
+                    SQLiteSessionMessageRepository(db) if messages is not None else None,
+                    SQLiteSessionRepository(db) if sessions is not None else None,
+                )
+            await self.session.commit()
+        except BaseException:
+            await self.session.rollback()
+            raise
 
     async def get_by_id(self, task_id: str) -> Optional[Task]:
         """根据 ID 获取任务"""

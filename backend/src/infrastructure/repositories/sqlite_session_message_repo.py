@@ -1,5 +1,6 @@
 """基础设施层 - SessionMessageRepository SQLite 实现"""
 
+from collections.abc import Callable
 from typing import List, Optional
 
 from sqlalchemy import delete, literal, select
@@ -40,25 +41,35 @@ class SQLiteSessionMessageRepository(ISessionMessageRepository):
 
     async def save_turn(self, user: SessionMessage, assistant: SessionMessage) -> SessionMessage:
         """Persist one deferred user/assistant pair, including retries of older task rows."""
-        if (
+        return await self.save_reply_with_artifacts(user, assistant)
+
+    async def save_assistant(self, assistant: SessionMessage) -> SessionMessage:
+        return await self.save_reply_with_artifacts(None, assistant)
+
+    async def save_reply_with_artifacts(
+        self, user: SessionMessage | None, assistant: SessionMessage,
+        write_artifacts: Callable[[], None] | None = None,
+    ) -> SessionMessage:
+        if assistant.role != SessionMessageRole.ASSISTANT or not assistant.task_id:
+            raise ValueError("A terminal assistant message must belong to a task")
+        if user is not None and (
             user.role != SessionMessageRole.USER
-            or assistant.role != SessionMessageRole.ASSISTANT
-            or not user.task_id
             or (user.session_id, user.task_id) != (assistant.session_id, assistant.task_id)
         ):
             raise ValueError("A message pair must belong to the same session and task")
-
+        first = user or assistant
         table = SessionMessageModel.__table__
-        turn = (table.c.session_id == user.session_id, table.c.task_id == user.task_id)
-        user_exists = select(table.c.id).where(*turn, table.c.role == user.role.value).exists()
-        values = self._column_values(user)
+        turn = (table.c.session_id == assistant.session_id, table.c.task_id == assistant.task_id)
+        role_exists = select(table.c.id).where(*turn, table.c.role == first.role.value).exists()
+        values = self._column_values(first)
         # INSERT ... SELECT ... WHERE NOT EXISTS acquires SQLite's writer lock
         # before checking the old rows. Concurrent finalizers then see the first commit.
         candidate = select(
             *(literal(value, type_=table.c[name].type) for name, value in values.items())
-        ).where(~user_exists)
+        ).where(~role_exists)
         try:
-            await self.session.execute(table.insert().from_select(list(values), candidate))
+            first_insert = await self.session.execute(table.insert().from_select(list(values), candidate))
+            inserted_assistant = user is None and first_insert.rowcount == 1
             stored = await self.session.scalar(
                 select(SessionMessageModel)
                 .where(*turn, table.c.role == assistant.role.value)
@@ -69,7 +80,11 @@ class SQLiteSessionMessageRepository(ISessionMessageRepository):
                 stored = SessionMessageModel(**self._column_values(assistant))
                 self.session.add(stored)
                 await self.session.flush()
+                inserted_assistant = True
             saved = self._to_entity(stored)
+            if inserted_assistant and write_artifacts is not None:
+                # The writer lock selects the owner before touching its public file names.
+                write_artifacts()
             await self.session.commit()
             return saved
         except BaseException:

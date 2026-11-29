@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.application.agent_loop.stream_event import StreamEventService
@@ -143,6 +144,18 @@ async def test_default_graph_complete_checkpoint_reconciles_history_and_closes_d
         as_node="llm_call",
     )
     assert not (await graph.aget_state(cfg)).next
+    # Simulate a SQLite write failure after the chat turn was prepared. The next
+    # subscriber must be able to project the same terminal checkpoint from scratch.
+    async with local.sessions.begin() as db:
+        await db.execute(text("""CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON tasks
+            BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END"""))
+    await reconnect(local)
+    async with local.sessions() as db:
+        assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).status is TaskStatus.RUNNING
+        assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
+    assert local.storage.read_events(local.directory) == []
+    async with local.sessions.begin() as db:
+        await db.execute(text("DROP TRIGGER reject_completion"))
     await reconnect(local)
     await reconnect(local)
     async with local.sessions() as db:

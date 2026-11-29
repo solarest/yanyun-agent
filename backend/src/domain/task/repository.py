@@ -1,6 +1,7 @@
 """领域层 - TaskRepository 接口"""
 
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
 from src.domain.task.entity import Task
@@ -8,6 +9,11 @@ from src.domain.task.entity import Task
 
 class ITaskRepository(ABC):
     """任务仓储接口"""
+
+    @asynccontextmanager
+    async def completion_scope(self, task_id, messages, sessions):
+        """Read the current task and bind its terminal writes to the available repositories."""
+        yield await self.get_by_id(task_id), self, messages, sessions
 
     @abstractmethod
     async def get_by_id(self, task_id: str) -> Optional[Task]:
