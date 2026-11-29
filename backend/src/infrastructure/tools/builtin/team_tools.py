@@ -16,7 +16,7 @@ import logging
 import uuid
 from typing import Optional
 
-from src.domain.entities.tool import ToolContext, ToolResult
+from src.domain.tools import ToolContext, ToolResult
 from src.domain.team.message import TeamMessage
 from src.domain.team.values import MessageType
 from src.infrastructure.tools.decorator import tool

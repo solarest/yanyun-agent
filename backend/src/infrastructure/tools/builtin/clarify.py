@@ -5,7 +5,7 @@
 
 from typing import Optional
 
-from src.domain.entities.tool import ToolContext, ToolResult
+from src.domain.tools import ToolContext, ToolResult
 from src.infrastructure.tools.decorator import tool
 
 

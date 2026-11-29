@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from src.domain.aggregates.task.task import Task, TaskConfig, TaskStatus
 from src.domain.entities.event_types import AgentEventType
-from src.domain.entities.tool import ToolContext, ToolResult
+from src.domain.tools import ToolContext, ToolResult
 from src.infrastructure.tools.decorator import tool
 
 logger = logging.getLogger(__name__)

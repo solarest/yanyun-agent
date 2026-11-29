@@ -19,7 +19,7 @@ from src.application.dtos.agent_dto import (
     UpdateAgentDTO,
 )
 from src.domain.agent.entity import Agent
-from src.domain.entities.tool import ToolDef
+from src.domain.tools import ToolDef
 from src.infrastructure.tools.registry import ToolRegistry
 from src.presentation.dependencies import (
     create_tool_registry,

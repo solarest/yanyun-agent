@@ -6,7 +6,7 @@ LangChain 属于外部框架，其类型只应在基础设施层出现。
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from src.domain.repositories.tool_registry import IToolRegistry
+from src.domain.tools import IToolRegistry
 
 
 class LangChainAdapter:
@@ -46,4 +46,4 @@ class LangChainAdapter:
     @staticmethod
     def tool_defs_to_openai_functions(tool_registry: IToolRegistry) -> list:
         """将工具转换为 OpenAI function schema 格式（供 bind_tools 使用）。"""
-        return [tool.to_tool_def().to_llm_schema() for tool in tool_registry.list_tools()]
+        return [tool_def.to_llm_schema() for tool_def in tool_registry.get_tool_defs()]

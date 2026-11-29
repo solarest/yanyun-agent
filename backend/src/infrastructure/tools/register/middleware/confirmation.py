@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from src.domain.entities.event_types import AgentEventType
-from src.domain.entities.tool import RegisteredTool, ToolContext, ToolResult
+from src.domain.tools import RegisteredTool, ToolContext, ToolResult
 from src.infrastructure.tools.confirmation.classifier import CommandClassifier
 from src.infrastructure.tools.confirmation.contract import (
     BYPASS_CONFIRMATION_KEY,
