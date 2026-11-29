@@ -232,15 +232,16 @@ class SendMessageUseCase:
                 )
             )
             self.running_tasks[task.id] = asyncio_task
-            asyncio_task.add_done_callback(
-                lambda t: logger.info("Agent loop task %s finished", task.id)
-            )
-            asyncio_task.add_done_callback(
-                lambda _t: self.running_tasks.pop(task.id, None)
-            )
+
+            def on_done(finished: asyncio.Task) -> None:
+                if self.running_tasks.get(task.id) is finished:
+                    self.running_tasks.pop(task.id)
+                logger.info("Agent loop task %s finished", task.id)
+
+            asyncio_task.add_done_callback(on_done)
 
         return {
             "user_message": user_msg,
             "task_id": task.id,
-            "asyncio_task": asyncio_task if (self.event_emitter and self.tool_registry) else None,
+            "asyncio_task": asyncio_task,
         }

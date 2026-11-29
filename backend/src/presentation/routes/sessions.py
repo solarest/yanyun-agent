@@ -1,6 +1,6 @@
 """表现层 - Session 路由"""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from src.application.dtos.session_dto import (
     ActiveTaskDTO,
@@ -239,7 +239,6 @@ async def send_message(
     agent_id: str,
     session_id: str,
     dto: SendMessageDTO,
-    request: Request,
     agent_repo: IAgentRepository = Depends(get_agent_repository),
     session_repo: ISessionRepository = Depends(get_session_repository),
     send_message_uc=Depends(get_send_message_use_case),
@@ -274,16 +273,7 @@ async def send_message(
         skill_ids=dto.skill_ids,
     )
 
-    # 将 asyncio.Task 存储到 app.state.running_tasks 以支持 cancel
-    asyncio_task = result.get("asyncio_task")
-    task_id = result["task_id"]
-    if asyncio_task is not None:
-        running_tasks: dict = request.app.state.running_tasks
-        running_tasks[task_id] = asyncio_task
-        asyncio_task.add_done_callback(
-            lambda _: running_tasks.pop(task_id, None))
-
     return SendMessageResponseDTO(
         user_message=_to_message_response(result["user_message"]),
-        task_id=task_id,
+        task_id=result["task_id"],
     )
