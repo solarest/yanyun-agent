@@ -674,3 +674,75 @@ async def test_task_only_cold_api_finishes_after_its_callers_session_exits(local
         assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).result == "local answer"
         assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
     assert not local.late
+
+
+async def test_cancel_before_the_resume_coroutine_starts_releases_its_slot(local):
+    task_id = local.item.id
+    cfg = config(local)
+    graph = approval_graph("parent").compile(checkpointer=saver(local))
+    await graph.ainvoke({"final_result": ""}, cfg)
+    ctx = resumes.ResumeContext(graph, cfg, task_id, local.item.session_id)
+    registry = PendingApprovalRegistry()
+    await registry.register("parent", "expected", source_task_id=task_id)
+    await local.manager.register(task_id, ctx)
+    assert await local.manager.resume(
+        task_id, "deny", approvals=registry, approval_stream="parent", tool_call_id="expected",
+    )
+    # Stay on this loop turn so the newly scheduled coroutine has not entered its finally block.
+    await local.manager.cancel(ctx)
+    assert ctx.finished.is_set()
+    assert not await local.manager.owns(task_id)
+    assert (await graph.aget_state(cfg)).next
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_delegated_waiter_follows_a_replaced_context_until_terminal(local, cancel):
+    task_id = local.item.id
+    graph = approval_graph("parent").compile(checkpointer=saver(local))
+    first, current = [resumes.ResumeContext(graph, config(local), task_id, "chat") for _ in range(2)]
+    await local.manager.register(task_id, first)
+    finished = first.finished
+    await local.manager.register(task_id, current)
+    await local.manager.remove(task_id, expected=first)
+    assert not finished.is_set()
+    assert await local.manager.get(task_id) is current
+    if cancel:
+        await local.manager.cancel(first)
+    else:
+        await local.manager.remove(task_id, expected=current)
+    assert finished.is_set() and current.finished.is_set()
+    assert not await local.manager.owns(task_id)
+
+
+async def test_finishing_an_older_resume_does_not_retire_its_replacement_card(local):
+    task_id = local.item.id
+    cfg = config(local)
+    graph = approval_graph("parent").compile(checkpointer=saver(local))
+    await graph.ainvoke({"final_result": ""}, cfg)
+    completing, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_before_completion(result):
+        completing.set()
+        await release.wait()
+
+    first = resumes.ResumeContext(graph, cfg, task_id, "chat", on_complete=wait_before_completion)
+    replacement = resumes.ResumeContext(graph, cfg, task_id, "chat")
+    registry = PendingApprovalRegistry()
+    await local.manager.register(task_id, first)
+    await registry.register("parent", "expected", source_task_id=task_id)
+    assert await local.manager.resume(
+        task_id, "deny", approvals=registry, approval_stream="parent", tool_call_id="expected",
+    )
+    handle = local.manager._running[task_id]
+    try:
+        await asyncio.wait_for(completing.wait(), 3)
+        await registry.register("parent", "next", source_task_id=task_id)
+        await local.manager.register(task_id, replacement)
+    finally:
+        release.set()
+        await asyncio.wait_for(handle, 3)
+    assert await registry.resolve("parent", "next") == task_id
+    assert await local.manager.get(task_id) is replacement
+    assert not first.finished.is_set()
+    await local.manager.remove(task_id, expected=replacement)
+    assert first.finished.is_set()

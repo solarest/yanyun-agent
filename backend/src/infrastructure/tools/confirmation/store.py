@@ -4,7 +4,7 @@
 顶层 / sub-agent / team 的 `ConfirmationMiddleware` 与 `/approvals` 端点
 共享同一实例——见 design 决策 θ。
 
-非阻塞版：注册表仅追踪"哪些 (task_id, tool_call_id) 处于待确认状态"，
+非阻塞版：以 SSE 流 task_id 和 tool_call_id 记录发卡的执行任务，
 不再持有 Future——暂停/恢复由 LangGraph interrupt() / Command(resume=...)
 机制处理。
 """
@@ -13,61 +13,90 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Optional
+from typing import Literal, Optional
+
+
+CardState = Literal["pending", "resuming", "handled"]
 
 
 class PendingApprovalRegistry:
-    """以 `(task_id, tool_call_id)` 为键的待审批调用注册表。
-
-    已接受的卡片在图重入期间暂时隐藏，避免重复登记和发射确认事件。
-    `task_id` 由调用方传入"有效 task_id"（sub-agent / team 取父 task_id）。
-    """
+    """Cards on an event stream, grouped by tool call and the graph that issued it."""
 
     def __init__(self) -> None:
-        self._pending: set[tuple[str, str]] = set()
-        self._resuming: set[tuple[str, str]] = set()
+        self._cards: dict[str, dict[str, dict[str, CardState]]] = {}
         self._lock = asyncio.Lock()
 
-    async def register(self, task_id: str, tool_call_id: str) -> bool:
-        """Register a card for display unless this node is replaying its accepted decision."""
-        key = (task_id, tool_call_id)
+    async def register(
+        self, task_id: str, tool_call_id: str, *, source_task_id: str | None = None,
+    ) -> bool:
+        source = task_id if source_task_id is None else source_task_id
         async with self._lock:
-            if key in self._resuming:
+            sources = self._cards.setdefault(task_id, {}).setdefault(tool_call_id, {})
+            if sources.get(source) == "resuming":
                 return False
-            self._pending.add(key)
+            sources[source] = "pending"
             return True
+
+    @staticmethod
+    def _resolve(sources: dict[str, CardState], source: str | None) -> str | None:
+        if source is None:
+            # Keep handled sources until the stream's task ends. A delayed submission
+            # without a source must not select a different sibling with the same call ID.
+            if len(sources) != 1:
+                return None
+            source = next(iter(sources))
+        return source if sources.get(source) == "pending" else None
+
+    async def resolve(
+        self, task_id: str, tool_call_id: str, source_task_id: str | None = None,
+    ) -> str | None:
+        async with self._lock:
+            sources = self._cards.get(task_id, {}).get(tool_call_id, {})
+            return self._resolve(sources, source_task_id)
 
     async def schedule_if_pending(
         self, task_id: str, tool_call_id: str, schedule: Callable[[], asyncio.Task[None]],
+        *, source_task_id: str | None = None, require_unique: bool = False,
     ) -> asyncio.Task[None] | None:
-        """Consume the card when its matching resume starts and suppress it during replay."""
-        key = (task_id, tool_call_id)
+        """Recheck the selected graph and consume its decision as one operation."""
         async with self._lock:
-            if key not in self._pending:
+            sources = self._cards.get(task_id, {}).get(tool_call_id, {})
+            source = self._resolve(sources, None if require_unique else source_task_id)
+            if source is None or (source_task_id is not None and source != source_task_id):
                 return None
             handle = schedule()
-            self._pending.remove(key)
-            self._resuming.add(key)
-            handle.add_done_callback(lambda _: self._resuming.discard(key))
+            sources[source] = "resuming"
+
+            def finished(_: asyncio.Task[None]) -> None:
+                sources[source] = "handled"
+
+            handle.add_done_callback(finished)
             return handle
 
     async def has(self, task_id: str, tool_call_id: str) -> bool:
-        """检查是否存在待确认调用。"""
         async with self._lock:
-            return (task_id, tool_call_id) in self._pending
+            return "pending" in self._cards.get(task_id, {}).get(tool_call_id, {}).values()
 
     async def consume(self, task_id: str, tool_call_id: str) -> bool:
-        """Remove an outstanding card and report whether it was present."""
         async with self._lock:
-            key = (task_id, tool_call_id)
-            if key not in self._pending:
+            sources = self._cards.get(task_id, {}).get(tool_call_id, {})
+            source = self._resolve(sources, None)
+            if source is None:
                 return False
-            self._pending.remove(key)
+            sources[source] = "handled"
             return True
 
     async def remove(self, task_id: str, tool_call_id: str) -> None:
-        """移除待确认调用登记。"""
         await self.consume(task_id, tool_call_id)
+
+    async def finish_task(self, task_id: str, stream_task_id: str | None = None) -> None:
+        """Release a terminal task's stream and retire its outstanding forwarded cards."""
+        async with self._lock:
+            self._cards.pop(task_id, None)
+            if stream_task_id and stream_task_id != task_id:
+                for sources in self._cards.get(stream_task_id, {}).values():
+                    if task_id in sources:
+                        sources[task_id] = "handled"
 
 
 class SessionApprovalStore:

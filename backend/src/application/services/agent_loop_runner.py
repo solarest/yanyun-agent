@@ -22,6 +22,7 @@ from src.domain.repositories.session_message_repository import (
 from src.application.services.task_completion_service import TaskCompletionService
 from src.domain.services.checkpoint_serializer import serialize_agent_state
 from src.infrastructure.agent.graph_invocation import invoke_graph
+from src.infrastructure.tools.confirmation.store import get_default_registry
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,7 @@ class AgentLoopRunner:
         # 从 config 中提取 event_emitter（build_all 已构建）
         effective_event_emitter = graph_config["configurable"]["event_emitter"]
 
+        leave_pending = False
         try:
             # Step 2: 执行 graph
             await effective_event_emitter.emit(task.id, AgentEventType.TASK_STARTED, {})
@@ -169,15 +171,19 @@ class AgentLoopRunner:
             )
 
         except GraphInterrupt:
-            await self._lifecycle.handle_interrupt(
-                task=task,
-                session_id=session_id,
-                graph=graph,
-                config=graph_config,
-                event_emitter=effective_event_emitter,
-                persist_session_messages=persist_session_messages,
-                task_dir=task_dir,
-            )
+            # Spawning tools await their delegated result, including human decisions.
+            # A top-level request can release its runner once the checkpoint is registered.
+            wait = is_sub_agent or team_role == "member"
+            try:
+                await self._lifecycle.handle_interrupt(
+                    task=task, session_id=session_id, graph=graph, config=graph_config,
+                    event_emitter=effective_event_emitter, persist_session_messages=persist_session_messages,
+                    task_dir=task_dir, wait_for_completion=wait,
+                )
+            except Exception as exc:
+                await self._lifecycle.handle_failure(task, exc, effective_event_emitter)
+            else:
+                leave_pending = not wait
 
         except asyncio.CancelledError:
             await self._lifecycle.handle_cancellation(
@@ -191,6 +197,10 @@ class AgentLoopRunner:
                 error=e,
                 event_emitter=effective_event_emitter,
             )
+
+        finally:
+            if not leave_pending:
+                await get_default_registry().finish_task(task.id, parent_task_id)
 
     def _save_checkpoint(self, task_id: str, task_dir: str | None, state: dict) -> None:
         """Save an AgentState checkpoint to file storage."""

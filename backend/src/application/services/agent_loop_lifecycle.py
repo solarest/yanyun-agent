@@ -71,6 +71,7 @@ class AgentLoopLifecycle:
         event_emitter: Optional[IEventEmitter],
         persist_session_messages: bool = True,
         task_dir: Optional[str] = None,
+        wait_for_completion: bool = False,
     ) -> None:
         """处理人在回路中断（GraphInterrupt）
 
@@ -108,22 +109,28 @@ class AgentLoopLifecycle:
                 except Exception as exc:
                     await fail_execution(repo, active, exc, event_emitter)
 
-        # The resume callback may finish in its own session as soon as registration is visible.
-        if self._task_repo:
-            task.status = TaskStatus.RUNNING
-            await self._task_repo.update(task)
-
-        await resume_mgr.register(
-            task.id,
-            ResumeContext(
-                graph=graph,
-                config=config,
-                task_id=task.id,
-                session_id=session_id,
-                on_complete=_finish_resume,
-                on_failure=_finish_resume,
-            ),
+        ctx = ResumeContext(
+            graph=graph, config=config, task_id=task.id, session_id=session_id,
+            on_complete=_finish_resume, on_failure=_finish_resume,
         )
+        try:
+            # The resume callback can commit a terminal result as soon as registration is visible.
+            if self._task_repo:
+                task.status = TaskStatus.RUNNING
+                await self._task_repo.update(task)
+            await resume_mgr.register(task.id, ctx)
+            if wait_for_completion:
+                await ctx.finished.wait()
+        except asyncio.CancelledError:
+            await resume_mgr.cancel(ctx)
+            # A concurrent resume can already have committed its outcome.
+            active = await self._task_repo.get_by_id(task.id) if self._task_repo else task
+            if active is not None and active.status == TaskStatus.RUNNING:
+                await self.handle_cancellation(active, event_emitter)
+            raise
+        except Exception:
+            await resume_mgr.cancel(ctx)
+            raise
 
     async def handle_cancellation(
         self,

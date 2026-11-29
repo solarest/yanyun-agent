@@ -12,3 +12,4 @@ class ApprovalDecisionDTO(BaseModel):
     decision: ApprovalDecision = Field(
         ..., description="用户决策：allow_once | allow_all | deny"
     )
+    sub_task_id: str | None = Field(None, description="确认卡所属的执行任务 ID")

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langgraph.errors import GraphInterrupt
@@ -36,6 +36,7 @@ class ResumeContext:
     # 恢复后回调：finalize task、更新状态等
     on_complete: Callable[[dict], Awaitable[None]] | None = None
     on_failure: Callable[[Exception], Awaitable[None]] | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
 
 
 class GraphResumeManager:
@@ -52,6 +53,10 @@ class GraphResumeManager:
         同一个 task_id 重复注册会覆盖（前一次中断未恢复就再次中断的情况）。
         """
         async with self._lock:
+            if previous := self._pending.get(task_id):
+                # A fresh context can replace this task's checkpoint. Its caller
+                # is still waiting for the same delegated execution to finish.
+                ctx.finished = previous.finished
             self._pending[task_id] = ctx
             logger.info(
                 "GraphResumeManager: registered task_id=%s for resume", task_id
@@ -62,15 +67,39 @@ class GraphResumeManager:
         async with self._lock:
             return self._pending.get(task_id)
 
-    async def remove(self, task_id: str, *, expected: ResumeContext | None = None) -> None:
+    async def remove(
+        self, task_id: str, *, expected: ResumeContext | None = None,
+        approvals: PendingApprovalRegistry | None = None, stream_id: str | None = None,
+    ) -> None:
         """移除恢复上下文（图执行完成或取消后调用）。"""
         async with self._lock:
             if expected is not None and self._pending.get(task_id) is not expected:
                 return
-            if self._pending.pop(task_id, None):
+            if ctx := self._pending.pop(task_id, None):
+                if approvals is not None:
+                    await approvals.finish_task(task_id, stream_id)
+                ctx.finished.set()
                 logger.info(
                     "GraphResumeManager: removed task_id=%s", task_id
                 )
+
+    async def cancel(self, ctx: ResumeContext) -> None:
+        """Cancel a delegated execution whose caller stopped waiting."""
+        async with self._lock:
+            current = self._pending.get(ctx.task_id)
+            if current is None or current.finished is not ctx.finished:
+                return
+            del self._pending[ctx.task_id]
+            handle = self._running.get(ctx.task_id)
+            if handle is not None:
+                handle.cancel()
+        if handle is not None:
+            await asyncio.gather(handle, return_exceptions=True)
+            # A coroutine cancelled before its first step never enters _run's finally.
+            async with self._lock:
+                if self._running.get(ctx.task_id) is handle:
+                    del self._running[ctx.task_id]
+        ctx.finished.set()
 
     async def owns(self, task_id: str) -> bool:
         """Whether a live decision or resumption already owns this execution."""
@@ -80,9 +109,11 @@ class GraphResumeManager:
     async def resume(
         self, task_id: str, decision: str, file_storage=None, task_repo=None,
         *, tool_call_id: str | None = None, sessions=None, event_emitter=None,
-        approvals: PendingApprovalRegistry | None = None,
+        approvals: PendingApprovalRegistry | None = None, approval_stream: str | None = None,
+        require_unique_approval: bool = False,
     ) -> bool:
         """Resume a registered context or load its checkpoint using the caller's storage."""
+        stream_id = approval_stream if approvals is not None and approval_stream is not None else task_id
         async with self._lock:
             if task_id in self._running:
                 return False
@@ -91,6 +122,10 @@ class GraphResumeManager:
         try:
             ctx = previous
             state = None
+            if stream_id != task_id and (
+                ctx is None or ctx.task_id != task_id or ctx.config["configurable"].get("thread_id") != task_id
+            ):
+                return False
             if ctx is None:
                 if file_storage is None:
                     return False
@@ -113,7 +148,7 @@ class GraphResumeManager:
                     state = await ctx.graph.aget_state(ctx.config)
                 ids = [
                     item.id for task in state.tasks for item in task.interrupts
-                    if isinstance(item.value, dict) and item.value.get("taskId") == task_id
+                    if isinstance(item.value, dict) and item.value.get("taskId") == stream_id
                     and item.value.get("toolCallId") == tool_call_id
                 ]
                 if len(ids) != 1:
@@ -121,7 +156,7 @@ class GraphResumeManager:
                 value = {ids[0]: decision}
 
             def schedule() -> asyncio.Task[None]:
-                return asyncio.create_task(self._run(ctx, Command(resume=value)))
+                return asyncio.create_task(self._run(ctx, Command(resume=value), approvals, stream_id))
 
             async with self._lock:
                 if self._pending.get(task_id) is not previous:
@@ -131,7 +166,10 @@ class GraphResumeManager:
                 else:
                     if tool_call_id is None:
                         return False
-                    handle = await approvals.schedule_if_pending(task_id, tool_call_id, schedule)
+                    handle = await approvals.schedule_if_pending(
+                        stream_id, tool_call_id, schedule, source_task_id=task_id,
+                        require_unique=require_unique_approval,
+                    )
                     if handle is None:
                         return False
                 self._pending[task_id] = ctx
@@ -144,7 +182,9 @@ class GraphResumeManager:
             if self._running.get(task_id) is None:
                 self._running.pop(task_id, None)
 
-    async def _run(self, ctx: ResumeContext, command: Command) -> None:
+    async def _run(
+        self, ctx: ResumeContext, command: Command, approvals: PendingApprovalRegistry | None, stream_id: str,
+    ) -> None:
         task_id = ctx.task_id
         keep_pending = False
         try:
@@ -169,8 +209,10 @@ class GraphResumeManager:
                     logger.exception("Could not record resumption failure for task %s", task_id)
         finally:
             if not keep_pending:
-                await self.remove(task_id, expected=ctx)
-            self._running.pop(task_id, None)
+                await self.remove(task_id, expected=ctx, approvals=approvals, stream_id=stream_id)
+            async with self._lock:
+                if self._running.get(task_id) is asyncio.current_task():
+                    del self._running[task_id]
 
 
 # ── 进程级共享单例 ─────────────────────────────────────────────

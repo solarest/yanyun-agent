@@ -205,7 +205,8 @@ async def submit_approval(
     原 runner 已退出时，可用支持独立执行的磁盘检查点恢复。
     """
     # 校验待审批调用存在（中间件已登记）
-    if not await registry.has(task_id, dto.toolCallId):
+    source_task_id = await registry.resolve(task_id, dto.toolCallId, dto.sub_task_id)
+    if source_task_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
@@ -221,12 +222,14 @@ async def submit_approval(
     from src.infrastructure.database.session import AsyncSessionLocal
 
     app_state = request.app.state if request is not None else None
-    owner = getattr(app_state, "running_tasks", {}).get(task_id)
-    storage = SessionFileStorage() if owner is None or owner.done() else None
+    owner = getattr(app_state, "running_tasks", {}).get(source_task_id)
+    storage = None
+    if source_task_id == task_id and (owner is None or owner.done()):
+        storage = SessionFileStorage()
     resumed = await get_default_resume_manager().resume(
-        task_id, dto.decision, file_storage=storage, sessions=AsyncSessionLocal,
+        source_task_id, dto.decision, file_storage=storage, sessions=AsyncSessionLocal,
         tool_call_id=dto.toolCallId, event_emitter=getattr(app_state, "event_service", None),
-        approvals=registry,
+        approvals=registry, approval_stream=task_id, require_unique_approval=dto.sub_task_id is None,
     )
     if not resumed:
         raise HTTPException(

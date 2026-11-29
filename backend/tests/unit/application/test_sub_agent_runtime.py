@@ -56,7 +56,17 @@ class LocalModel:
 
 
 @pytest.fixture
-async def parent_runtime(tmp_path, request):
+def approvals(monkeypatch):
+    from src.infrastructure.tools.confirmation import store
+
+    registry = store.PendingApprovalRegistry()
+    monkeypatch.setattr(store, "_default_registry", registry)
+    monkeypatch.setattr(store, "_default_session_store", store.SessionApprovalStore())
+    return registry
+
+
+@pytest.fixture
+async def parent_runtime(tmp_path, request, approvals):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'runtime.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -185,3 +195,180 @@ async def test_spawn_reports_which_dependency_is_missing(missing, error):
     )
     assert not result.success
     assert result.error == error
+
+
+@pytest.mark.parametrize("mode", ["single", "siblings", "parent_card", "cancel", "team", "team_error"])
+async def test_live_confirmation_returns_to_its_delegated_task(
+    parent_runtime, approvals, tmp_path, monkeypatch, mode,
+):
+    import httpx
+    from fastapi import FastAPI
+    from unittest.mock import AsyncMock
+
+    from src.domain.tools import RegisteredTool, ToolPolicy
+    from src.infrastructure.agent import graph_resume_manager as resumes
+    from src.infrastructure.database import session as database
+    from src.infrastructure.llm import llm_provider_impl
+    from src.infrastructure.tools.register import decorator
+    from src.presentation import dependencies
+    from src.presentation.routes import tasks
+
+    parent, llm, _, engine, _ = parent_runtime
+    is_team = mode.startswith("team")
+    if mode == "team_error":
+        update = SQLiteTaskRepository.update
+
+        async def fail_interrupt_update(repo, task):
+            if task.id.startswith("team-sub-") and task.status is TaskStatus.RUNNING:
+                raise OSError("could not persist pause")
+            return await update(repo, task)
+
+        monkeypatch.setattr(SQLiteTaskRepository, "update", fail_interrupt_update)
+    manager = resumes.GraphResumeManager()
+    monkeypatch.setattr(resumes, "_default_resume_manager", manager)
+    monkeypatch.setattr(database, "async_engine", engine)
+    monkeypatch.setattr(llm_provider_impl, "LLMProviderImpl", lambda: llm)
+    note = AsyncMock()
+    shell = RegisteredTool(name="shell", description="Local preview", func=note, policy=ToolPolicy())
+    parent.tool_registry.register(shell)
+    monkeypatch.setattr(decorator, "get_collected_tools", lambda: [shell])
+    results = {}
+    note_call = {"name": "shell", "id": "write-note", "args": {"command": "echo preview > note.txt"}}
+
+    async def responses(messages, config):
+        task_id = config["metadata"]["task_id"]
+        if isinstance(messages[-1], ToolMessage):
+            results[task_id] = [msg.content for msg in messages if isinstance(msg, ToolMessage)]
+            if (mode == "parent_card" and not task_id.startswith("sub-")
+                    and messages[-1].tool_call_id != "write-note"):
+                yield AIMessageChunk(content="", tool_calls=[note_call])
+            else:
+                yield AIMessageChunk(content=f"Finished {task_id}")
+        elif task_id.startswith(("sub-", "team-sub-")):
+            yield AIMessageChunk(content="", tool_calls=[note_call])
+        elif is_team:
+            yield AIMessageChunk(content="", tool_calls=[{
+                "name": "assign_team_task", "id": "assignment",
+                "args": {"agent_id": "agent", "task_description": "Preview note"},
+            }])
+        else:
+            yield AIMessageChunk(content="", tool_calls=[
+                {"name": "session_spawn", "id": f"spawn-{i}",
+                 "args": {"description": f"Preview note {i}", "tools": ["shell"]}}
+                for i in range(2 if mode == "siblings" else 1)
+            ])
+
+    monkeypatch.setattr(llm, "astream", responses)
+    events = []
+    save_event = parent.event_emitter._save_event
+
+    def record(task_id, event):
+        events.append(event)
+        save_event(task_id, event)
+
+    monkeypatch.setattr(parent.event_emitter, "_save_event", record)
+    app = FastAPI()
+    app.include_router(tasks.router)
+    app.state.event_service = parent.event_emitter
+    app.state.running_tasks = parent.running_tasks
+    app.dependency_overrides[dependencies.get_pending_approval_registry] = lambda: approvals
+    team = dict(team_mode=True, team_role="leader", team_id="local", team_message_bus=AsyncMock())
+    result = await parent.execute("agent", "chat", "Review notes", workspace=str(tmp_path),
+                                  **(team if is_team else {}))
+    parent_id, handle = result["task_id"], result["asyncio_task"]
+
+    def data(name):
+        return [event.data for event in events if event.event_type == name]
+
+    try:
+        count = 2 if mode == "siblings" else 1
+        async with asyncio.timeout(5):
+            while len(cards := data("tool:confirmation_required")) != count:
+                await asyncio.sleep(.005)
+            children = [card.get("sub_task_id") or card["taskId"] for card in cards]
+            if mode == "team_error":
+                await handle
+                child, = children
+                assert not await manager.owns(child)
+                assert not await approvals.has(child, "write-note")
+                assert (await parent.task_repo.get_by_id(child)).status == TaskStatus.FAILED
+                report, = data("team:task:reported")
+                assert (report["task_id"], report["status"]) == (child, "failed")
+                note.assert_not_awaited()
+                return
+            for child in children:
+                while not (ctx := await manager.get(child)):
+                    await asyncio.sleep(.005)
+                assert ctx.config["configurable"]["thread_id"] == child
+                state = await ctx.graph.aget_state(ctx.config)
+                paused, = [item.value for task in state.tasks for item in task.interrupts]
+                assert paused["taskId"] == (child if is_team else parent_id)
+                assert paused["toolCallId"] == "write-note"
+
+        if is_team:
+            assignment, = data("team:task:assigned")
+            assert (assignment["taskId"], assignment["task_id"]) == (parent_id, children[0])
+            assert "sub_task_id" not in cards[0]
+        else:
+            assert all(card["taskId"] == parent_id for card in cards)
+            assert len(set(children)) == count
+
+        if mode == "cancel":
+            handle.cancel()
+            await asyncio.wait_for(handle, 5)
+            assert (await parent.task_repo.get_by_id(parent_id)).status == TaskStatus.CANCELLED
+            assert (await parent.task_repo.get_by_id(children[0])).status == TaskStatus.CANCELLED
+            assert not await manager.owns(children[0])
+            assert not await approvals.has(parent_id, "write-note")
+            note.assert_not_awaited()
+            return
+
+        payload = {"toolCallId": "write-note", "decision": "deny"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            for i, card in enumerate(cards):
+                url = f"/api/tasks/{card['taskId']}/approvals"
+                if mode == "siblings":
+                    assert (await client.post(url, json=payload)).status_code == 404
+                assert not data("sub_agent:failed")
+                assert not data("team:task:reported")
+                assert (await parent.task_repo.get_by_id(parent_id)).status == TaskStatus.RUNNING
+                child = children[i]
+                assert (await parent.task_repo.get_by_id(child)).status == TaskStatus.RUNNING
+                body = {**payload, "sub_task_id": child} if mode == "siblings" else payload
+                reply = await client.post(url, json=body)
+                assert reply.status_code == 200, reply.text
+                async with asyncio.timeout(5):
+                    while await manager.owns(child):
+                        await asyncio.sleep(.005)
+                repeated = {**body, "sub_task_id": child} if mode == "parent_card" else body
+                assert (await client.post(url, json=repeated)).status_code == 404
+                assert (await parent.task_repo.get_by_id(child)).status == TaskStatus.COMPLETED
+            await asyncio.wait_for(handle, 5)
+            if mode == "parent_card":
+                # The parent now issues its own card with the child's completed call ID.
+                card = data("tool:confirmation_required")[-1]
+                assert card["taskId"] == parent_id and "sub_task_id" not in card
+                assert await manager.get(parent_id)
+                assert (await client.post(url, json=payload)).status_code == 404
+                assert (await client.post(url, json={**payload, "sub_task_id": parent_id})).status_code == 200
+                async with asyncio.timeout(5):
+                    while await manager.owns(parent_id):
+                        await asyncio.sleep(.005)
+
+        assert (await parent.task_repo.get_by_id(parent_id)).status == TaskStatus.COMPLETED
+        assert len(data("tool:confirmation_required")) == count + (mode == "parent_card")
+        assert all(any("拒绝" in message for message in results[child]) for child in children)
+        assert all(any(f"Finished {child}" in message for message in results[parent_id]) for child in children)
+        if is_team:
+            report, = data("team:task:reported")
+            assert (report["taskId"], report["status"], report["result"]) == (
+                parent_id, "completed", f"Finished {children[0]}",
+            )
+        else:
+            assert {event["sub_task_id"] for event in data("sub_agent:completed")} == set(children)
+            assert not data("sub_agent:failed")
+        note.assert_not_awaited()
+    finally:
+        if not handle.done():
+            handle.cancel()
+            await asyncio.gather(handle, return_exceptions=True)

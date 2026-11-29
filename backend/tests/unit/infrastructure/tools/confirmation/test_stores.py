@@ -73,3 +73,31 @@ class TestSessionApprovalStore:
         s = SessionApprovalStore()
         await s.allow("sess-1", "sudo")
         assert await s.is_allowed("sess-1", "rm-recursive") is False
+
+
+@pytest.mark.asyncio
+async def test_unscoped_claim_rechecks_the_source_when_another_sibling_registers():
+    import asyncio
+    from unittest.mock import Mock
+
+    registry = PendingApprovalRegistry()
+    await registry.register("parent", "note", source_task_id="first")
+    assert await registry.resolve("parent", "note") == "first"
+    await registry.register("parent", "note", source_task_id="second")
+    schedule = Mock(side_effect=lambda: asyncio.create_task(asyncio.sleep(0)))
+    assert await registry.schedule_if_pending(
+        "parent", "note", schedule, source_task_id="first", require_unique=True,
+    ) is None
+    schedule.assert_not_called()
+    handle = await registry.schedule_if_pending("parent", "note", schedule, source_task_id="first")
+    await handle
+    assert await registry.resolve("parent", "note") is None
+    assert await registry.resolve("parent", "note", "second") == "second"
+
+    # A later sibling reusing an already completed call also needs its own source.
+    await registry.register("parent", "late", source_task_id="first")
+    await (await registry.schedule_if_pending("parent", "late", schedule, source_task_id="first"))
+    await registry.register("parent", "late", source_task_id="second")
+    assert await registry.resolve("parent", "late") is None
+    await registry.finish_task("parent")
+    assert await registry.resolve("parent", "note", "second") is None
