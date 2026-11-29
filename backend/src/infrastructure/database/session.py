@@ -3,8 +3,10 @@
 from pathlib import Path
 
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+
+from src.infrastructure.database import Base
 
 # 数据库文件固定位于 backend/ 目录下，避免相对路径因工作目录不同导致多处生成 db 文件
 # 目录层级：backend/src/infrastructure/database/session.py -> parents[3] = backend/
@@ -43,10 +45,6 @@ AsyncSessionLocal = sessionmaker(
     autoflush=False,
     expire_on_commit=False,
 )
-
-# Base 类用于声明 ORM 模型
-Base = declarative_base()
-
 
 def get_db():
     """获取数据库 Session 的依赖注入函数 (同步)
