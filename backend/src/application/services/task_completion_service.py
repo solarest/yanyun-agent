@@ -169,7 +169,7 @@ class TaskCompletionService:
 
         assistant_msg: Optional[SessionMessage] = None
         if persist_session_messages:
-            # Persist user message from file storage (deferred from HTTP request phase)
+            user_msg = None
             if self._file_storage and task_dir is not None:
                 user_msg_data = self._file_storage.read_user_msg(task_dir)
                 if user_msg_data:
@@ -178,10 +178,13 @@ class TaskCompletionService:
                         task_id=task.id,
                         role=SessionMessageRole.USER,
                         content=user_msg_data.get("content", ""),
-                        segments=[],
-                        status=MessageStatus.COMPLETED,
+                        created_at=task.created_at,
                     )
-                    await self.message_repo.add(user_msg)
+                    # Older user_msg.json files contain only the message content and scope.
+                    if user_msg_data.get("id"):
+                        user_msg.id = user_msg_data["id"]
+                    if user_msg_data.get("created_at"):
+                        user_msg.created_at = datetime.fromisoformat(user_msg_data["created_at"])
 
             assistant_msg = SessionMessage(
                 session_id=session_id,
@@ -196,7 +199,10 @@ class TaskCompletionService:
                 status=MessageStatus.ERROR if error else MessageStatus.COMPLETED,
                 error=error,
             )
-            assistant_msg = await self.message_repo.add(assistant_msg)
+            if user_msg is not None:
+                assistant_msg = await self.message_repo.save_turn(user_msg, assistant_msg)
+            else:
+                assistant_msg = await self.message_repo.add(assistant_msg)
 
         if self.task_repo:
             task.status = TaskStatus.FAILED if error else TaskStatus.COMPLETED

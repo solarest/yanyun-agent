@@ -175,6 +175,8 @@ class SendMessageUseCase:
             )
             if self._file_storage and task_dir is not None:
                 self._file_storage.write_user_msg(task_dir, {
+                    "id": user_msg.id,
+                    "created_at": user_msg.created_at.isoformat(),
                     "role": "user",
                     "content": content,
                     "session_id": session_id,

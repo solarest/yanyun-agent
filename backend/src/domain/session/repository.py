@@ -50,6 +50,13 @@ class ISessionMessageRepository(ABC):
         pass
 
     @abstractmethod
+    async def save_turn(
+        self, user: SessionMessage, assistant: SessionMessage
+    ) -> SessionMessage:
+        """Atomically store a deferred task turn, returning its persisted assistant."""
+        ...
+
+    @abstractmethod
     async def update(self, message: SessionMessage) -> SessionMessage:
         """更新消息"""
         pass

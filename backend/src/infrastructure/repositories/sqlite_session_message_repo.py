@@ -2,7 +2,7 @@
 
 from typing import List, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.domain.aggregates.session.session_message import (
@@ -32,11 +32,49 @@ class SQLiteSessionMessageRepository(ISessionMessageRepository):
         return self._to_entity(model)
 
     async def add(self, entity: SessionMessage) -> SessionMessage:
-        model = self._to_model(entity)
+        model = SessionMessageModel(**self._column_values(entity))
         self.session.add(model)
         await self.session.commit()
         await self.session.refresh(model)
         return self._to_entity(model)
+
+    async def save_turn(self, user: SessionMessage, assistant: SessionMessage) -> SessionMessage:
+        """Persist one deferred user/assistant pair, including retries of older task rows."""
+        if (
+            user.role != SessionMessageRole.USER
+            or assistant.role != SessionMessageRole.ASSISTANT
+            or not user.task_id
+            or (user.session_id, user.task_id) != (assistant.session_id, assistant.task_id)
+        ):
+            raise ValueError("A message pair must belong to the same session and task")
+
+        table = SessionMessageModel.__table__
+        turn = (table.c.session_id == user.session_id, table.c.task_id == user.task_id)
+        user_exists = select(table.c.id).where(*turn, table.c.role == user.role.value).exists()
+        values = self._column_values(user)
+        # INSERT ... SELECT ... WHERE NOT EXISTS acquires SQLite's writer lock
+        # before checking the old rows. Concurrent finalizers then see the first commit.
+        candidate = select(
+            *(literal(value, type_=table.c[name].type) for name, value in values.items())
+        ).where(~user_exists)
+        try:
+            await self.session.execute(table.insert().from_select(list(values), candidate))
+            stored = await self.session.scalar(
+                select(SessionMessageModel)
+                .where(*turn, table.c.role == assistant.role.value)
+                .order_by(table.c.created_at, table.c.id)
+                .limit(1)
+            )
+            if stored is None:
+                stored = SessionMessageModel(**self._column_values(assistant))
+                self.session.add(stored)
+                await self.session.flush()
+            saved = self._to_entity(stored)
+            await self.session.commit()
+            return saved
+        except BaseException:
+            await self.session.rollback()
+            raise
 
     async def update(self, entity: SessionMessage) -> SessionMessage:
         result = await self.session.execute(
@@ -98,19 +136,20 @@ class SQLiteSessionMessageRepository(ISessionMessageRepository):
             created_at=model.created_at,
         )
 
-    def _to_model(self, entity: SessionMessage) -> SessionMessageModel:
-        return SessionMessageModel(
-            id=entity.id,
-            session_id=entity.session_id,
-            task_id=entity.task_id,
-            role=entity.role.value,
-            content=entity.content,
-            thinking_content=entity.thinking_content,
-            tool_calls=entity.tool_calls,
-            tool_results=entity.tool_results,
-            segments=entity.segments,
-            status=entity.status.value,
-            error=entity.error,
-            cost=entity.cost,
-            created_at=entity.created_at,
-        )
+    @staticmethod
+    def _column_values(entity: SessionMessage) -> dict:
+        return {
+            "id": entity.id,
+            "session_id": entity.session_id,
+            "task_id": entity.task_id,
+            "role": entity.role.value,
+            "content": entity.content,
+            "thinking_content": entity.thinking_content,
+            "tool_calls": entity.tool_calls,
+            "tool_results": entity.tool_results,
+            "segments": entity.segments,
+            "status": entity.status.value,
+            "error": entity.error,
+            "cost": entity.cost,
+            "created_at": entity.created_at,
+        }
