@@ -2,7 +2,9 @@
 
 import logging
 import os
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Lock
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -20,6 +22,13 @@ from src.presentation.routes.teams import router as teams_router
 # 加载 .env 环境变量（供 os.getenv 使用）
 load_dotenv()
 
+_LOGGING_LOCK = Lock()
+_LOG_FILES = (
+    ("llm.call", "llm-call.log", "_llm_call_tag"),
+    ("tool.call", "tool-call.log", "_tool_call_tag"),
+    ("src.infrastructure.agent.nodes", "node.log", "_node_log_tag"),
+)
+
 
 def _setup_logging() -> None:
     """初始化全局日志配置
@@ -29,43 +38,54 @@ def _setup_logging() -> None:
     - `tool.call` logger 额外写入独立文件 logs/tool-call.log
     - `src.infrastructure.agent.nodes` logger 额外写入独立文件 logs/node.log
     """
-    root_logger = logging.getLogger()
-    if not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
-        root_logger.setLevel(logging.INFO)
-        stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-        )
-        root_logger.addHandler(stream_handler)
+    with _LOGGING_LOCK:
+        log_dir = Path(os.getenv("LLM_LOG_DIR", Path(__file__).resolve().parents[3] / "logs"))
+        _configure_file_handlers(log_dir.resolve())
+        root_logger = logging.getLogger()
+        if not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
+            root_logger.setLevel(logging.INFO)
+            stream_handler = logging.StreamHandler()
+            stream_handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            root_logger.addHandler(stream_handler)
 
-    log_dir = Path(os.getenv("LLM_LOG_DIR", Path(
-        __file__).resolve().parents[3] / "logs"))
+
+def _configure_file_handlers(log_dir: Path) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as pending:
+        # 先打开全部目标文件，某个目录不可写时保留原有的整组日志。
+        destinations = []
+        for name, filename, tag in _LOG_FILES:
+            logger = logging.getLogger(name)
+            path = log_dir / filename
+            owned = [h for h in logger.handlers if isinstance(h, logging.FileHandler) and getattr(h, tag, False)]
+            active = owned[0] if owned else None
+            prepared = None
+            if active is None or Path(active.baseFilename) != path:
+                prepared = logging.FileHandler(path, encoding="utf-8")
+                pending.callback(prepared.close)
+                prepared.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+                setattr(prepared, tag, True)
+            destinations.append((logger, active, prepared, owned[1:]))
 
-    _attach_file_handler(
-        logging.getLogger("llm.call"), log_dir / "llm-call.log", tag="_llm_call_tag"
-    )
-    _attach_file_handler(
-        logging.getLogger("tool.call"), log_dir / "tool-call.log", tag="_tool_call_tag"
-    )
-    _attach_file_handler(
-        logging.getLogger("src.infrastructure.agent.nodes"),
-        log_dir / "node.log",
-        tag="_node_log_tag",
-    )
-
-
-def _attach_file_handler(target_logger: logging.Logger, file_path: Path, tag: str) -> None:
-    """为指定 logger 挂载独立的 FileHandler（通过 tag 属性防止 reload 时重复注册）"""
-    target_logger.setLevel(logging.INFO)
-    if any(getattr(h, tag, False) for h in target_logger.handlers):
-        return
-    file_handler = logging.FileHandler(file_path, encoding="utf-8")
-    file_handler.setFormatter(logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s"))
-    setattr(file_handler, tag, True)
-    target_logger.addHandler(file_handler)
+        for logger, active, prepared, duplicates in destinations:
+            logger.setLevel(logging.INFO)
+            if active is None:
+                logger.addHandler(prepared)
+            elif prepared is not None:
+                # 保留已被发送线程选中的 handler；其下一次 emit 将使用新流。
+                with active.lock:
+                    old_stream = active.setStream(prepared.stream)
+                    active.baseFilename = prepared.baseFilename
+                    prepared.stream = None
+                prepared.close()
+                if old_stream is not None:
+                    old_stream.close()
+            for old in duplicates:
+                logger.removeHandler(old)
+                old.close()
+        pending.pop_all()
 
 
 def create_app() -> FastAPI:
