@@ -21,6 +21,17 @@ def test_domain_stays_independent_of_the_outer_layers(graph):
     assert not violations, sorted(violations)
 
 
+def test_infrastructure_never_imports_presentation(graph):
+    edges = [
+        (module, dependency)
+        for module, dependencies in graph.items()
+        if module.startswith("src.infrastructure.")
+        for dependency in dependencies
+        if dependency == "src.presentation" or dependency.startswith("src.presentation.")
+    ]
+    assert not edges, sorted(edges)
+
+
 @pytest.mark.parametrize("package", ["src.infrastructure.database", "src.infrastructure.agent"])
 def test_runtime_package_imports_are_acyclic(graph, package):
     modules = {module for module in graph if module == package or module.startswith(package + ".")}

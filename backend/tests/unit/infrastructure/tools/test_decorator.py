@@ -7,18 +7,12 @@ from src.infrastructure.tools.decorator import (
     _extract_parameters,
     _parse_docstring_params,
     _python_type_to_schema_type,
-    clear_collected_tools,
     get_collected_tools,
     tool,
 )
 
 
-@pytest.fixture(autouse=True)
-def _clean_collector():
-    """每个测试前清空全局收集器"""
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
+pytestmark = pytest.mark.usefixtures("isolated_tool_collector")
 
 
 class TestExtractParameters:

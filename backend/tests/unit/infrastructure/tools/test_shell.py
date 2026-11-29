@@ -4,14 +4,6 @@ import pytest
 
 from src.domain.entities.tool import ToolContext, ToolResult
 from src.infrastructure.tools.builtin.shell import shell
-from src.infrastructure.tools.decorator import clear_collected_tools
-
-
-@pytest.fixture(autouse=True)
-def _clean():
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
 
 
 class TestShellTool:

@@ -8,16 +8,12 @@ from src.domain.entities.tool import (
     ToolPolicy,
     ToolResult,
 )
-from src.infrastructure.tools.decorator import clear_collected_tools, tool
+from src.infrastructure.tools.decorator import tool
 from src.infrastructure.tools.pipeline import ExecutionPipeline
 from src.infrastructure.tools.registry import ToolRegistry
 
 
-@pytest.fixture(autouse=True)
-def _clean_collector():
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
+pytestmark = pytest.mark.usefixtures("isolated_tool_collector")
 
 
 def _make_tool(name: str = "echo") -> RegisteredTool:

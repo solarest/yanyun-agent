@@ -17,14 +17,6 @@ from src.infrastructure.tools.builtin.file_ops import (
     file_write,
 )
 from src.infrastructure.tools.builtin.clarify import clarify
-from src.infrastructure.tools.decorator import clear_collected_tools
-
-
-@pytest.fixture(autouse=True)
-def _clean():
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
 
 
 # === web_search 测试 ===

@@ -20,7 +20,7 @@ from src.domain.interfaces.llm_provider import ILLMProvider
 from src.domain.interfaces.prompt_context_interface import PromptContextInterface
 from src.infrastructure.agent import SQLiteAgentRepository
 from src.infrastructure.agent.prompt_context_impl import PromptContextImpl
-from src.infrastructure.llm.config import LLMSettings
+from src.infrastructure.llm.config import get_llm_settings
 from src.infrastructure.llm.llm_provider_impl import LLMProviderImpl
 from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
 from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
@@ -120,12 +120,6 @@ def get_prompt_context() -> PromptContextInterface:
 
 
 # LLM 依赖注入
-@lru_cache()
-def get_llm_settings() -> LLMSettings:
-    """获取 LLM 配置单例"""
-    return LLMSettings()
-
-
 def get_llm_provider() -> ILLMProvider:
     """获取 LLM Provider 实例"""
     return LLMProviderImpl()
@@ -181,17 +175,10 @@ def create_tool_registry() -> IToolRegistry:
 
     组装 ExecutionPipeline + 中间件 + 自动注册内置工具。
     """
+    from src.infrastructure.tools.builtin import load_agent_tools
     from src.infrastructure.tools.confirmation.pipeline import build_default_pipeline
 
-    # 导入内置工具模块（触发 @tool 装饰器注册）
-    import src.infrastructure.tools.builtin.web_search  # noqa: F401
-    import src.infrastructure.tools.builtin.web_fetch  # noqa: F401
-    import src.infrastructure.tools.builtin.file_ops  # noqa: F401
-    import src.infrastructure.tools.builtin.clarify  # noqa: F401
-    import src.infrastructure.tools.builtin.task_create  # noqa: F401
-    import src.infrastructure.tools.builtin.task_update  # noqa: F401
-    import src.infrastructure.tools.builtin.shell  # noqa: F401
-    import src.infrastructure.tools.builtin.session_spawn  # noqa: F401
+    load_agent_tools()
     import src.infrastructure.tools.builtin.team_tools  # noqa: F401
 
     # 构建中间件管道（Confirmation 置于 Security 之前 = Timeout 之外）

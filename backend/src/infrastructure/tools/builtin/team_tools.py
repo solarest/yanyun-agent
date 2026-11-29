@@ -253,21 +253,23 @@ async def assign_team_task(
                 session_repo=member_session_repo,
             )
 
-            # 获取 member 工具集：从 GLOBAL 注册表过滤（不能用 leader 的过滤后注册表）
+            # A member starts from the full catalog, including registered extensions.
+            from src.infrastructure.tools.builtin import load_agent_tools
+            from src.infrastructure.tools.register.decorator import get_collected_tools
             from src.infrastructure.tools.registry import ToolRegistry
-            from src.presentation.dependencies import create_tool_registry
+
+            load_agent_tools()
             member_registry = ToolRegistry()
-            global_registry = create_tool_registry()
-            for tool in global_registry.list_tools():
+            for tool in get_collected_tools():
                 if tool.name in ("update_team_tasks", "assign_team_task",
                                  "check_team_reports", "session_spawn",
                                  "task_create", "task_update"):
                     continue
                 member_registry.register(tool)
 
-            # 获取 llm_provider（从 context 或全局单例）
-            from src.presentation.dependencies import get_llm_provider, get_llm_settings
-            llm_provider = get_llm_provider()
+            from src.infrastructure.llm.config import get_llm_settings
+            from src.infrastructure.llm.llm_provider_impl import LLMProviderImpl
+
             llm_settings = get_llm_settings()
 
             from src.infrastructure.agent import SQLiteAgentRepository
@@ -275,7 +277,7 @@ async def assign_team_task(
 
             member_runner = AgentLoopRunner(
                 agent_repo=agent_repo,
-                llm_provider=llm_provider,
+                llm_provider=LLMProviderImpl(),
                 prompt_context=PromptContextImpl(),
                 message_repo=member_message_repo,
                 skill_repo=None,

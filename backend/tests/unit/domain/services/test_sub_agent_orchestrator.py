@@ -6,16 +6,11 @@ from src.domain.services.sub_agent_orchestrator import (
     SUB_AGENT_EXCLUDED_TOOLS,
 )
 from src.infrastructure.tools.registry import ToolRegistry
-from src.infrastructure.tools.decorator import tool, clear_collected_tools
+from src.infrastructure.tools.decorator import tool
 from src.domain.entities.tool import ToolContext, ToolResult
 
 
-@pytest.fixture(autouse=True)
-def clear_tools():
-    """每个测试前后清空工具收集器"""
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
+pytestmark = pytest.mark.usefixtures("isolated_tool_collector")
 
 
 class TestSubAgentOrchestrator:

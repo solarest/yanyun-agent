@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 from pydantic import Field, SecretStr
@@ -81,3 +82,9 @@ class LLMSettings(BaseSettings):
         populate_by_name=True,
         extra="ignore",
     )
+
+
+@lru_cache()
+def get_llm_settings() -> LLMSettings:
+    """Application defaults shared by HTTP and background team execution."""
+    return LLMSettings()

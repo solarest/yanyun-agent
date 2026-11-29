@@ -6,14 +6,6 @@ import pytest
 
 from src.domain.entities.tool import ToolContext, ToolResult
 from src.infrastructure.tools.builtin.web_fetch import web_fetch
-from src.infrastructure.tools.decorator import clear_collected_tools
-
-
-@pytest.fixture(autouse=True)
-def _clean():
-    clear_collected_tools()
-    yield
-    clear_collected_tools()
 
 
 # === web_fetch 测试 ===

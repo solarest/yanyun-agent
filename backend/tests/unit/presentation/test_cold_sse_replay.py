@@ -276,13 +276,6 @@ async def test_announced_team_member_can_subscribe_before_its_row_exists(disk, m
     app = app_with(service)
     announced, begin = asyncio.Queue(), asyncio.Event()
     monkeypatch.setattr(database, "async_engine", sessions.kw["bind"])
-    monkeypatch.setattr(dependencies, "get_llm_provider", lambda: None)
-    monkeypatch.setattr(
-        dependencies, "get_llm_settings", lambda: SimpleNamespace(default_model="offline")
-    )
-    monkeypatch.setattr(
-        dependencies, "create_tool_registry", lambda: SimpleNamespace(list_tools=list)
-    )
 
     async def emit(task_id, kind, payload):
         if kind == "team:task:assigned":
