@@ -4,6 +4,8 @@
 通过 GraphResumeManager 恢复图执行。
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -45,26 +47,20 @@ class TestSubmitApprovalEndpoint:
     """task 5.1：POST /api/tasks/{task_id}/approvals 校验与错误处理。"""
 
     @pytest.mark.asyncio
-    async def test_registered_toolcall_clears_and_returns_200(self) -> None:
-        """已登记的 toolCallId → 清理登记并返回 200。
+    async def test_registered_card_remains_pending_before_its_graph_is_ready(self, monkeypatch):
+        from src.infrastructure.agent.checkpoint_recovery import StoredCheckpoint
 
-        注：图恢复依赖 GraphResumeManager（完整 LangGraph 集成测试单独覆盖），
-        此处验证登记清理语义。
-        """
+        monkeypatch.setattr(StoredCheckpoint, "load", AsyncMock(return_value=None))
         reg = PendingApprovalRegistry()
         await reg.register("t1", "c1")
 
-        # 注意：图恢复需要 GraphResumeManager 中有对应上下文，
-        # 单元测试中无上下文 → 会 404。但登记存在性已校验通过。
         with pytest.raises(HTTPException) as exc:
             await submit_approval(
-                "t1", ApprovalDecisionDTO(toolCallId="c1", decision="allow_once"), reg
+                "t1", ApprovalDecisionDTO(toolCallId="c1", decision="deny"), reg
             )
-        # 登记存在但无图上下文 → 404 (NO_PENDING_GRAPH)
         assert exc.value.status_code == 404
-
-        # 登记已被端点清理
-        assert await reg.has("t1", "c1") is False
+        assert exc.value.detail["error"]["code"] == "NO_PENDING_GRAPH"
+        assert await reg.has("t1", "c1")
 
     @pytest.mark.asyncio
     async def test_unknown_toolcall_returns_404(self) -> None:

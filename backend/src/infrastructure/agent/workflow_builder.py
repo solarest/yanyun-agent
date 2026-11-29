@@ -21,6 +21,8 @@ from src.infrastructure.agent.nodes.llm_call_node import llm_call_node
 from src.infrastructure.agent.nodes.tool_execute_node import tool_execute_node
 from src.infrastructure.agent.save_checkpoint_node import save_checkpoint_node
 
+REQUIRES_LIVE_CONTEXT = "requires_live_context"
+
 
 class AgentWorkflowBuilder(IAgentWorkflowBuilder):
     """为默认执行与指定 checkpointer 的恢复执行编译同一 Agent 工作流。"""
@@ -37,8 +39,8 @@ class AgentWorkflowBuilder(IAgentWorkflowBuilder):
     def build_with_checkpointer(cls, checkpointer) -> CompiledStateGraph:
         """Compile a fresh workflow with the caller's checkpointer."""
         workflow = StateGraph(AgentState)
-        workflow.add_node("llm_call", llm_call_node)
-        workflow.add_node("tool_execute", tool_execute_node)
+        workflow.add_node("llm_call", llm_call_node, metadata={REQUIRES_LIVE_CONTEXT: True})
+        workflow.add_node("tool_execute", tool_execute_node, metadata={REQUIRES_LIVE_CONTEXT: True})
         workflow.add_node("context_compact", context_compact_node)
         workflow.add_node("save_checkpoint", save_checkpoint_node)
         workflow.set_entry_point("context_compact")

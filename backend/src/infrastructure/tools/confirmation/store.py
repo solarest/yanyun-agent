@@ -12,24 +12,44 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Optional
 
 
 class PendingApprovalRegistry:
     """以 `(task_id, tool_call_id)` 为键的待审批调用注册表。
 
-    仅追踪存在性（供 /approvals 端点校验），不再持有 Future。
+    已接受的卡片在图重入期间暂时隐藏，避免重复登记和发射确认事件。
     `task_id` 由调用方传入"有效 task_id"（sub-agent / team 取父 task_id）。
     """
 
     def __init__(self) -> None:
         self._pending: set[tuple[str, str]] = set()
+        self._resuming: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
 
-    async def register(self, task_id: str, tool_call_id: str) -> None:
-        """登记一个待确认调用（非阻塞——不再创建 Future）。"""
+    async def register(self, task_id: str, tool_call_id: str) -> bool:
+        """Register a card for display unless this node is replaying its accepted decision."""
+        key = (task_id, tool_call_id)
         async with self._lock:
-            self._pending.add((task_id, tool_call_id))
+            if key in self._resuming:
+                return False
+            self._pending.add(key)
+            return True
+
+    async def schedule_if_pending(
+        self, task_id: str, tool_call_id: str, schedule: Callable[[], asyncio.Task[None]],
+    ) -> asyncio.Task[None] | None:
+        """Consume the card when its matching resume starts and suppress it during replay."""
+        key = (task_id, tool_call_id)
+        async with self._lock:
+            if key not in self._pending:
+                return None
+            handle = schedule()
+            self._pending.remove(key)
+            self._resuming.add(key)
+            handle.add_done_callback(lambda _: self._resuming.discard(key))
+            return handle
 
     async def has(self, task_id: str, tool_call_id: str) -> bool:
         """检查是否存在待确认调用。"""
@@ -37,7 +57,7 @@ class PendingApprovalRegistry:
             return (task_id, tool_call_id) in self._pending
 
     async def consume(self, task_id: str, tool_call_id: str) -> bool:
-        """Take one registered decision exactly once across overlapping submissions."""
+        """Remove an outstanding card and report whether it was present."""
         async with self._lock:
             key = (task_id, tool_call_id)
             if key not in self._pending:

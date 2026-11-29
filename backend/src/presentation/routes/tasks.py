@@ -201,13 +201,11 @@ async def submit_approval(
 ):
     """提交命令确认决策。
 
-    校验 PendingApprovalRegistry 中存在对应 toolCallId 后，
-    通过 GraphResumeManager 以 Command(resume=decision) 恢复图执行。
-    如果内存中无上下文（进程重启），回退到 checkpointer.json 恢复。
-    不存在对应待审批调用则返回 404。
+    GraphResumeManager 匹配当前中断并安排恢复时，才消费中间件登记的卡片。
+    原 runner 已退出时，可用支持独立执行的磁盘检查点恢复。
     """
     # 校验待审批调用存在（中间件已登记）
-    if not await registry.consume(task_id, dto.toolCallId):
+    if not await registry.has(task_id, dto.toolCallId):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
@@ -222,10 +220,13 @@ async def submit_approval(
     from src.infrastructure.agent.graph_resume_manager import get_default_resume_manager
     from src.infrastructure.database.session import AsyncSessionLocal
 
-    events = getattr(request.app.state, "event_service", None) if request is not None else None
+    app_state = request.app.state if request is not None else None
+    owner = getattr(app_state, "running_tasks", {}).get(task_id)
+    storage = SessionFileStorage() if owner is None or owner.done() else None
     resumed = await get_default_resume_manager().resume(
-        task_id, dto.decision, file_storage=SessionFileStorage(), sessions=AsyncSessionLocal,
-        tool_call_id=dto.toolCallId, event_emitter=events,
+        task_id, dto.decision, file_storage=storage, sessions=AsyncSessionLocal,
+        tool_call_id=dto.toolCallId, event_emitter=getattr(app_state, "event_service", None),
+        approvals=registry,
     )
     if not resumed:
         raise HTTPException(

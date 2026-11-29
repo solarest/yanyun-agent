@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -310,9 +310,36 @@ async def test_reconnect_never_invokes_a_persisted_pending_interrupt(local, monk
     assert not local.storage.read_events(local.directory)
 
 
-@pytest.mark.parametrize(
-    "warm", [True, False], ids=["live-graph", "registered-card-with-disk-graph"]
-)
+def approval_client(local, registry, running_tasks=None):
+    app = FastAPI()
+    app.include_router(tasks.router)
+    app.state.event_service = local.events
+    app.state.running_tasks = running_tasks or {}
+    app.dependency_overrides[dependencies.get_pending_approval_registry] = lambda: registry
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=f"http://test/api/tasks/{local.item.id}/"
+    )
+
+
+async def wait_for_completion(local):
+    async with asyncio.timeout(3):
+        while await local.manager.owns(local.item.id):
+            await asyncio.sleep(0)
+
+
+async def register_live_graph(local, graph, cfg):
+    async with database.AsyncSessionLocal() as db:
+        repo = SQLiteTaskRepository(db)
+        completion = TaskCompletionService(
+            SQLiteSessionMessageRepository(db), repo, file_storage=local.storage
+        )
+        await AgentLoopLifecycle(repo, completion).handle_interrupt(
+            local.item, local.item.session_id, graph, cfg, local.events,
+            task_dir=str(local.directory),
+        )
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["live-graph", "registered-card-with-disk-graph"])
 @pytest.mark.parametrize("fail", [False, True])
 async def test_explicit_approval_resumes_current_call_once_and_closes_correctly(
     local, fail, warm, monkeypatch
@@ -328,39 +355,20 @@ async def test_explicit_approval_resumes_current_call_once_and_closes_correctly(
     await graph.ainvoke({"final_result": ""}, cfg)
     registry = PendingApprovalRegistry()
     await registry.register(local.item.id, "expected")
-    app = FastAPI()
-    app.include_router(tasks.router)
-    app.state.event_service = local.events
-    app.state.running_tasks = {}
-    app.dependency_overrides[dependencies.get_pending_approval_registry] = lambda: registry
+    payload = {"toolCallId": "expected", "decision": "deny"}
     if warm:
-        async with database.AsyncSessionLocal() as db:
-            repo = SQLiteTaskRepository(db)
-            completion = TaskCompletionService(
-                SQLiteSessionMessageRepository(db), repo, file_storage=local.storage
-            )
-            lifecycle = AgentLoopLifecycle(repo, completion)
-            await lifecycle.handle_interrupt(
-                local.item,
-                local.item.session_id,
-                graph,
-                cfg,
-                local.events,
-                task_dir=str(local.directory),
-            )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        endpoint = f"/api/tasks/{local.item.id}/approvals"
-        payload = {"toolCallId": "expected", "decision": "deny"}
+        # The card and its disk interrupt can both precede the live runner's registration.
+        async with approval_client(local, registry, {local.item.id: asyncio.current_task()}) as client:
+            early = await client.post("approvals", json=payload)
+        assert early.status_code == 404
+        assert early.json()["detail"]["error"]["code"] == "NO_PENDING_GRAPH"
+        await register_live_graph(local, graph, cfg)
+    async with approval_client(local, registry) as client:
         responses = await asyncio.gather(
-            client.post(endpoint, json=payload), client.post(endpoint, json=payload)
+            client.post("approvals", json=payload), client.post("approvals", json=payload)
         )
         assert sorted(res.status_code for res in responses) == [200, 404]
-    for _ in range(300):
-        if not await local.manager.get(local.item.id):
-            break
-        await asyncio.sleep(0.005)
+    await wait_for_completion(local)
     async with local.sessions() as db:
         item = await SQLiteTaskRepository(db).get_by_id(local.item.id)
         history = await SQLiteSessionMessageRepository(db).list_by_session(item.session_id)
@@ -370,6 +378,144 @@ async def test_explicit_approval_resumes_current_call_once_and_closes_correctly(
     assert [e["type"] for e in local.storage.read_events(local.directory)].count(expected) == 1
     assert not local.late
     assert set(local.entered) == set(local.exited)
+
+
+async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
+    from src.domain.entities.tool import RegisteredTool
+    from src.infrastructure.tools.confirmation.pipeline import build_default_pipeline
+    from src.infrastructure.tools.confirmation.store import SessionApprovalStore
+    from src.infrastructure.tools.register.registry import ToolRegistry
+
+    registry = PendingApprovalRegistry()
+    tools = ToolRegistry(build_default_pipeline(registry, SessionApprovalStore()))
+    shell = AsyncMock()
+    tools.register(RegisteredTool(name="shell", description="", func=shell))
+
+    class LocalModel:
+        async def astream(self, messages, config):
+            yield AIMessageChunk(content="Decision recorded")
+
+    cfg = config(local)
+    cfg["configurable"].update(
+        llm=LocalModel(), tool_registry=tools, session_id=local.item.session_id,
+        event_emitter=local.events,
+    )
+    tool = {"name": "shell", "id": "preview", "args": {"command": "echo preview > note.txt"}}
+    graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
+    await graph.aupdate_state(
+        cfg,
+        {
+            "task_id": local.item.id, "messages": [AIMessage(content="", tool_calls=[tool])],
+            "pending_tool_calls": [{"id": tool["id"], "name": tool["name"], "input": tool["args"]}],
+            "current_turn": 1, "max_turns": 3, "should_end": False,
+        },
+        as_node="llm_call",
+    )
+    pause = await graph.ainvoke(None, cfg)
+    assert pause["__interrupt__"][0].value["toolCallId"] == "preview"
+    path = local.directory / "checkpointer.json"
+    before = path.read_bytes()
+    payload = {"toolCallId": "preview", "decision": "deny"}
+    async with approval_client(local, registry) as client:
+        unavailable = await client.post("approvals", json=payload)
+        await wait_for_completion(local)
+        assert unavailable.status_code == 404
+        assert unavailable.json()["detail"]["error"]["code"] == "NO_PENDING_GRAPH"
+        assert await registry.has(local.item.id, "preview")
+        assert path.read_bytes() == before
+        async with local.sessions() as db:
+            repo = SQLiteTaskRepository(db)
+            messages = SQLiteSessionMessageRepository(db)
+            assert (await repo.get_by_id(local.item.id)).status is TaskStatus.RUNNING
+            assert await messages.list_by_session(local.item.session_id) == []
+        await register_live_graph(local, graph, cfg)
+        assert (await client.post("approvals", json=payload)).status_code == 200
+        await wait_for_completion(local)
+        assert (await client.post("approvals", json=payload)).status_code == 404
+    shell.assert_not_awaited()
+    events = [e["type"] for e in local.storage.read_events(local.directory)]
+    assert events.count("tool:confirmation_required") == 1
+    assert not await registry.has(local.item.id, "preview")
+    async with local.sessions() as db:
+        assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).status is TaskStatus.COMPLETED
+        history = await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id)
+        assert [message.content for message in history] == ["local", "Decision recorded"]
+
+
+async def test_next_card_can_retry_after_the_previous_resumption_yields(local, monkeypatch):
+    registry = PendingApprovalRegistry()
+    offered, pause, ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    task_id = local.item.id
+    graph = StateGraph(LocalState)
+
+    def first(state):
+        return {"final_result": interrupt({"taskId": task_id, "toolCallId": "first"})}
+
+    async def second(state):
+        await registry.register(task_id, "second")
+        offered.set()
+        await pause.wait()
+        return {"final_result": interrupt({"taskId": task_id, "toolCallId": "second"})}
+
+    graph.add_sequence([first, second])
+    graph.add_edge(START, "first")
+    graph.add_edge("second", END)
+    compiled = graph.compile(checkpointer=saver(local))
+    cfg = config(local)
+    await registry.register(task_id, "first")
+    await compiled.ainvoke({"final_result": ""}, cfg)
+    context = resumes.ResumeContext(compiled, cfg, task_id, local.item.session_id)
+    await local.manager.register(task_id, context)
+    register = local.manager.register
+
+    async def notify_ready(*args):
+        await register(*args)
+        ready.set()
+
+    monkeypatch.setattr(local.manager, "register", notify_ready)
+    async with approval_client(local, registry) as client:
+        payload = {"toolCallId": "second", "decision": "deny"}
+        first_reply = await client.post("approvals", json={"toolCallId": "first", "decision": "deny"})
+        assert first_reply.status_code == 200
+        await asyncio.wait_for(offered.wait(), 3)
+        try:
+            early = await client.post("approvals", json=payload)
+        finally:
+            pause.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert early.status_code == 404
+        assert early.json()["detail"]["error"]["code"] == "NO_PENDING_GRAPH"
+        assert (await client.post("approvals", json=payload)).status_code == 200
+        await wait_for_completion(local)
+        assert (await compiled.aget_state(cfg)).values["final_result"] == "deny"
+        assert (await client.post("approvals", json=payload)).status_code == 404
+
+
+async def test_immediate_approval_cannot_be_overwritten_by_initial_runner(local, monkeypatch):
+    registry = PendingApprovalRegistry()
+    task_id = local.item.id
+    cfg = config(local)
+    graph = approval_graph(task_id).compile(checkpointer=saver(local))
+    await graph.ainvoke({"final_result": ""}, cfg)
+    await registry.register(task_id, "expected")
+    register = local.manager.register
+
+    async with approval_client(local, registry) as client:
+        async def approve_when_registered(*args):
+            await register(*args)
+            response = await client.post(
+                "approvals", json={"toolCallId": "expected", "decision": "deny"}
+            )
+            assert response.status_code == 200
+            await wait_for_completion(local)
+
+        monkeypatch.setattr(local.manager, "register", approve_when_registered)
+        await register_live_graph(local, graph, cfg)
+    async with local.sessions() as db:
+        task = await SQLiteTaskRepository(db).get_by_id(task_id)
+        assert (task.status, task.result) == (TaskStatus.COMPLETED, "deny")
+    await reconnect(local)
+    assert [e["type"] for e in local.storage.read_events(local.directory)].count("task:completed") == 1
 
 
 async def test_nested_terminal_checkpoint_keeps_parent_chat_history_separate(local):
@@ -405,6 +551,26 @@ async def test_nested_terminal_checkpoint_keeps_parent_chat_history_separate(loc
         "task:completed",
     ]
     assert local.storage.read_events(local.directory) == []
+
+
+async def test_task_only_decision_waits_for_an_actual_interrupt(local):
+    graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
+    cfg = config(local)
+    await graph.aupdate_state(
+        cfg, {"task_id": local.item.id, "messages": [], "current_turn": 0},
+        as_node="context_compact",
+    )
+    path = local.directory / "checkpointer.json"
+    before = path.read_bytes()
+    async with local.sessions() as db:
+        accepted = await local.manager.resume(
+            local.item.id, "deny", local.storage, SQLiteTaskRepository(db),
+        )
+    await wait_for_completion(local)
+    assert not accepted
+    assert path.read_bytes() == before
+    async with local.sessions() as db:
+        assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).status is TaskStatus.RUNNING
 
 
 async def test_task_only_cold_api_finishes_after_its_callers_session_exits(local, monkeypatch):

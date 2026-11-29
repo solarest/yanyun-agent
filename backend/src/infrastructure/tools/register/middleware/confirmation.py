@@ -89,10 +89,10 @@ class ConfirmationMiddleware:
         }
 
         # 登记待审批（供 /approvals 端点校验存在性）
-        await self._registry.register(effective_task_id, tool_call_id)
+        display_card = await self._registry.register(effective_task_id, tool_call_id)
 
         # 发射 SSE 事件通知前端展示确认卡片
-        if emitter is not None:
+        if display_card and emitter is not None:
             await emitter.emit(
                 effective_task_id,
                 AgentEventType.TOOL_CONFIRMATION_REQUIRED,

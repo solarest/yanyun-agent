@@ -10,6 +10,7 @@ from pathlib import Path
 
 from langgraph.errors import GraphInterrupt
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import StateSnapshot
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.services.session_file_storage import SessionFileStorage
@@ -21,7 +22,7 @@ from src.application.services.task_completion_service import (
 from src.domain.agent_loop.event_emitter import IEventEmitter
 from src.domain.task import ITaskRepository, TaskStatus
 from src.infrastructure.agent.file_backed_saver import FileBackedSaver
-from src.infrastructure.agent.workflow_builder import AgentWorkflowBuilder
+from src.infrastructure.agent.workflow_builder import REQUIRES_LIVE_CONTEXT, AgentWorkflowBuilder
 from src.infrastructure.repositories.message_repositories import background_task_completion
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,17 @@ class StoredCheckpoint:
         return cls(
             task_id, task.session_id, directory, graph, config, services, persist_history, events
         )
+
+    async def state_for_resume(self) -> StateSnapshot | None:
+        """A checkpoint restores graph data. Live model and tool dependencies belong to its runner."""
+        state = await self.graph.aget_state(self.config)
+        if not any(task.interrupts for task in state.tasks):
+            return None
+        if any(
+            (self.graph.nodes[name].metadata or {}).get(REQUIRES_LIVE_CONTEXT) for name in state.next
+        ):
+            return None
+        return state
 
     async def finalize(self, result: dict | Exception | asyncio.CancelledError) -> None:
         # Each background decision/terminal transition owns and closes its own session.

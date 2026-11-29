@@ -108,6 +108,11 @@ class AgentLoopLifecycle:
                 except Exception as exc:
                     await fail_execution(repo, active, exc, event_emitter)
 
+        # The resume callback may finish in its own session as soon as registration is visible.
+        if self._task_repo:
+            task.status = TaskStatus.RUNNING
+            await self._task_repo.update(task)
+
         await resume_mgr.register(
             task.id,
             ResumeContext(
@@ -119,11 +124,6 @@ class AgentLoopLifecycle:
                 on_failure=_finish_resume,
             ),
         )
-
-        # 更新任务状态为"运行中"（非终态）
-        if self._task_repo:
-            task.status = TaskStatus.RUNNING
-            await self._task_repo.update(task)
 
     async def handle_cancellation(
         self,

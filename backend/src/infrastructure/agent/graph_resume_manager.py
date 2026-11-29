@@ -20,6 +20,7 @@ from langgraph.types import Command
 
 from src.infrastructure.agent.checkpoint_recovery import StoredCheckpoint
 from src.infrastructure.agent.graph_invocation import invoke_graph
+from src.infrastructure.tools.confirmation.store import PendingApprovalRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ class GraphResumeManager:
     async def resume(
         self, task_id: str, decision: str, file_storage=None, task_repo=None,
         *, tool_call_id: str | None = None, sessions=None, event_emitter=None,
+        approvals: PendingApprovalRegistry | None = None,
     ) -> bool:
         """Resume a registered context or load its checkpoint using the caller's storage."""
         async with self._lock:
@@ -88,6 +90,7 @@ class GraphResumeManager:
             previous = self._pending.get(task_id)
         try:
             ctx = previous
+            state = None
             if ctx is None:
                 if file_storage is None:
                     return False
@@ -96,6 +99,9 @@ class GraphResumeManager:
                 )
                 if checkpoint is None:
                     return False
+                state = await checkpoint.state_for_resume()
+                if state is None:
+                    return False
                 ctx = ResumeContext(
                     graph=checkpoint.graph, config=checkpoint.config, task_id=task_id,
                     session_id=checkpoint.session_id, on_complete=checkpoint.finalize,
@@ -103,7 +109,8 @@ class GraphResumeManager:
                 )
             value = decision
             if tool_call_id is not None:
-                state = await ctx.graph.aget_state(ctx.config)
+                if state is None:
+                    state = await ctx.graph.aget_state(ctx.config)
                 ids = [
                     item.id for task in state.tasks for item in task.interrupts
                     if isinstance(item.value, dict) and item.value.get("taskId") == task_id
@@ -112,11 +119,23 @@ class GraphResumeManager:
                 if len(ids) != 1:
                     return False
                 value = {ids[0]: decision}
+
+            def schedule() -> asyncio.Task[None]:
+                return asyncio.create_task(self._run(ctx, Command(resume=value)))
+
             async with self._lock:
                 if self._pending.get(task_id) is not previous:
                     return False
+                if approvals is None:
+                    handle = schedule()
+                else:
+                    if tool_call_id is None:
+                        return False
+                    handle = await approvals.schedule_if_pending(task_id, tool_call_id, schedule)
+                    if handle is None:
+                        return False
                 self._pending[task_id] = ctx
-                self._running[task_id] = asyncio.create_task(self._run(ctx, Command(resume=value)))
+                self._running[task_id] = handle
             return True
         except Exception:
             logger.exception("Could not load a pending decision for task %s", task_id)
