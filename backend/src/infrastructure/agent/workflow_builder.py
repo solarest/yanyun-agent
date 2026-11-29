@@ -14,6 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from src.domain.aggregates.agent.agent_state import AgentState
 from src.domain.interfaces.agent_workflow import IAgentWorkflowBuilder
+from src.infrastructure.agent.file_backed_saver import FileBackedSaver
 from src.infrastructure.agent.nodes.context_compact_node import context_compact_node
 from src.infrastructure.agent.nodes.llm_call_node import llm_call_node
 from src.infrastructure.agent.nodes.tool_execute_node import tool_execute_node
@@ -31,7 +32,7 @@ def _default_checkpointer() -> MemorySaver:
     """进程级单例 MemorySaver——确保初始执行与恢复使用同一实例。"""
     global _checkpointer_singleton
     if _checkpointer_singleton is None:
-        _checkpointer_singleton = MemorySaver()
+        _checkpointer_singleton = FileBackedSaver()
     return _checkpointer_singleton
 
 

@@ -10,10 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
+from langgraph.errors import GraphInterrupt
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
+
+from src.domain.task.entity import TaskStatus
+from src.infrastructure.agent.graph_invocation import invoke_graph
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +34,8 @@ class ResumeContext:
     task_id: str
     session_id: str
     # 恢复后回调：finalize task、更新状态等
-    on_complete: Any = None  # async callable(result)
+    on_complete: Callable[[dict], Awaitable[None]] | None = None
+    on_failure: Callable[[Exception], Awaitable[None]] | None = None
 
 
 class GraphResumeManager:
@@ -48,7 +56,7 @@ class GraphResumeManager:
                 "GraphResumeManager: registered task_id=%s for resume", task_id
             )
 
-    async def get(self, task_id: str) -> Optional[ResumeContext]:
+    async def get(self, task_id: str) -> ResumeContext | None:
         """获取恢复上下文（不移除，恢复完成后再 remove）。"""
         async with self._lock:
             return self._pending.get(task_id)
@@ -75,8 +83,6 @@ class GraphResumeManager:
         Returns:
             True 如果找到并启动了恢复；False 如果没有待恢复的上下文。
         """
-        from langgraph.types import Command
-
         ctx = await self.get(task_id)
         if ctx is not None:
             return await self._resume_from_context(task_id, decision, ctx)
@@ -94,9 +100,6 @@ class GraphResumeManager:
 
     async def _resume_from_context(self, task_id: str, decision: str, ctx) -> bool:
         """Resume using in-memory ResumeContext."""
-        from langgraph.types import Command
-        from langgraph.errors import GraphInterrupt as GI
-
         async def _resume_loop():
             current_config = ctx.config
             current_config["configurable"]["thread_id"] = task_id
@@ -107,9 +110,7 @@ class GraphResumeManager:
                     "GraphResumeManager: resuming task_id=%s with decision=%s",
                     task_id, decision,
                 )
-                result = await ctx.graph.ainvoke(
-                    Command(resume=decision), current_config
-                )
+                result = await invoke_graph(ctx.graph, Command(resume=decision), current_config)
                 logger.info(
                     "GraphResumeManager: task_id=%s completed, result keys=%s",
                     task_id, list(result.keys()) if result else "None",
@@ -117,7 +118,7 @@ class GraphResumeManager:
                 if ctx.on_complete:
                     await ctx.on_complete(result)
 
-            except GI:
+            except GraphInterrupt:
                 logger.info(
                     "GraphResumeManager: task_id=%s interrupted again, "
                     "re-registering for next decision", task_id
@@ -128,10 +129,15 @@ class GraphResumeManager:
 
             except asyncio.CancelledError:
                 logger.info("GraphResumeManager: task_id=%s resume cancelled", task_id)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "GraphResumeManager: task_id=%s resume failed", task_id
                 )
+                if ctx.on_failure:
+                    try:
+                        await ctx.on_failure(exc)
+                    except Exception:
+                        logger.exception("Failed to record resume failure for task %s", task_id)
             finally:
                 if should_cleanup:
                     await self.remove(task_id)
@@ -147,8 +153,6 @@ class GraphResumeManager:
         Loads checkpointer state from file, rebuilds the graph with
         FileBackedSaver, and resumes with Command(resume=decision).
         """
-        from datetime import datetime
-        from langgraph.types import Command
         from src.infrastructure.agent.file_backed_saver import FileBackedSaver
 
         try:
@@ -165,7 +169,7 @@ class GraphResumeManager:
                 logger.warning("CheckpointResume: no checkpointer.json for %s", task_id)
                 return False
 
-            saver = FileBackedSaver(file_path=str(ckpt_file))
+            saver = FileBackedSaver(file_path=str(ckpt_file), thread_id=task_id)
             from src.infrastructure.agent.workflow_builder import AgentWorkflowBuilder
             graph = AgentWorkflowBuilder.build_with_checkpointer(saver)
 
@@ -173,36 +177,25 @@ class GraphResumeManager:
                 "configurable": {
                     "thread_id": task_id,
                     "checkpoint_ns": "",
+                    "checkpointer_file": str(ckpt_file),
                 }
             }
 
-            async def _resume_loop():
-                try:
-                    result = await graph.ainvoke(
-                        Command(resume=decision), config
-                    )
-                    logger.info(
-                        "CheckpointResume: task_id=%s resumed successfully", task_id
-                    )
-                    # Update task status after successful resume
-                    task.status = result.get("error") and "failed" or "completed"
-                    task.completed_at = datetime.now()
-                    task.result = result.get("final_result")
-                    task.error = result.get("error")
-                    await task_repo.update(task)
-                except Exception:
-                    logger.exception(
-                        "CheckpointResume: task_id=%s resume failed", task_id
-                    )
-                    try:
-                        task.status = "failed"
-                        task.completed_at = datetime.now()
-                        await task_repo.update(task)
-                    except Exception:
-                        pass
+            async def complete(result):
+                task.status = TaskStatus.FAILED if result.get("error") else TaskStatus.COMPLETED
+                task.completed_at = datetime.now()
+                task.result = result.get("final_result")
+                task.error = result.get("error")
+                await task_repo.update(task)
 
-            asyncio.create_task(_resume_loop())
-            return True
+            async def fail(error):
+                task.status = TaskStatus.FAILED
+                task.completed_at = datetime.now()
+                task.error = str(error)
+                await task_repo.update(task)
+
+            context = ResumeContext(graph, config, task_id, session_id, complete, fail)
+            return await self._resume_from_context(task_id, decision, context)
 
         except Exception:
             logger.exception("CheckpointResume: failed for task %s", task_id)
@@ -211,7 +204,7 @@ class GraphResumeManager:
 
 # ── 进程级共享单例 ─────────────────────────────────────────────
 
-_default_resume_manager: Optional[GraphResumeManager] = None
+_default_resume_manager: GraphResumeManager | None = None
 
 
 def get_default_resume_manager() -> GraphResumeManager:

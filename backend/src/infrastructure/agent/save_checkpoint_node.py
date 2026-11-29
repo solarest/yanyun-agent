@@ -4,16 +4,13 @@ This node is placed between context_compact and llm_call in the agent
 workflow. It serializes the current MemorySaver state to checkpointer.json.
 """
 
-import json
-import logging
 from pathlib import Path
 
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.types import RunnableConfig
 
-from src.infrastructure.agent.file_backed_saver import _to_json_safe
+from src.infrastructure.agent.file_backed_saver import write_snapshot
 from src.infrastructure.agent.workflow_builder import _default_checkpointer
-
-logger = logging.getLogger(__name__)
 
 
 def save_checkpoint_node(state: dict, config: RunnableConfig | None = None) -> dict:
@@ -38,22 +35,14 @@ def save_checkpoint_node(state: dict, config: RunnableConfig | None = None) -> d
     configurable = config.get("configurable", {})
     file_path = configurable.get("checkpointer_file")
 
-    if not file_path:
+    thread_id = configurable.get("thread_id")
+    if not file_path or thread_id is None:
         return {}
 
-    try:
+    # LangGraph injects the saver used to compile this graph into its node config.
+    # Direct calls outside a graph retain the default in-process saver.
+    saver = configurable.get(CONFIG_KEY_CHECKPOINTER)
+    if saver is None:
         saver = _default_checkpointer()
-
-        data = _to_json_safe({
-            "storage": dict(saver.storage),
-            "writes": dict(saver.writes),
-            "blobs": dict(saver.blobs),
-        })
-
-        p = Path(file_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, ensure_ascii=False))
-    except Exception:
-        logger.exception("save_checkpoint_node: failed to persist checkpointer state")
-
+    write_snapshot(saver, Path(file_path), thread_id)
     return {}

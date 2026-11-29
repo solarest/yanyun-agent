@@ -93,7 +93,10 @@ async def _try_resume_task(task_id: str, event_service) -> None:
     from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
     from src.application.services.session_file_storage import SessionFileStorage
     from src.infrastructure.agent.file_backed_saver import FileBackedSaver
+    from src.infrastructure.agent.graph_invocation import invoke_graph
     from src.infrastructure.agent.workflow_builder import AgentWorkflowBuilder
+    from src.domain.task.entity import TaskStatus
+    from langgraph.errors import GraphInterrupt
 
     try:
         async with AsyncSessionLocal() as db:
@@ -112,7 +115,7 @@ async def _try_resume_task(task_id: str, event_service) -> None:
                 return
 
             # Load checkpointer state and rebuild graph
-            saver = FileBackedSaver(file_path=str(ckpt_file))
+            saver = FileBackedSaver(file_path=str(ckpt_file), thread_id=task_id)
             graph = AgentWorkflowBuilder.build_with_checkpointer(saver)
 
             # Build config with event emitter for live streaming
@@ -123,6 +126,7 @@ async def _try_resume_task(task_id: str, event_service) -> None:
                     "event_emitter": event_service,
                     "llm_model": task.model if hasattr(task, 'model') else None,
                     "session_id": session_id,
+                    "checkpointer_file": str(ckpt_file),
                 }
             }
 
@@ -130,17 +134,19 @@ async def _try_resume_task(task_id: str, event_service) -> None:
             async def _run():
                 from datetime import datetime
                 try:
-                    result = await graph.ainvoke(None, config)
+                    result = await invoke_graph(graph, None, config)
                     logger.info("SSE resume: task %s completed", task_id)
                     # Update task status
-                    task.status = "completed"
+                    task.status = TaskStatus.COMPLETED
                     task.completed_at = datetime.now()
                     task.result = result.get("final_result") if isinstance(result, dict) else None
                     await task_repo.update(task)
+                except GraphInterrupt:
+                    logger.info("SSE resume: task %s is waiting for a decision", task_id)
                 except Exception:
                     logger.exception("SSE resume: task %s failed", task_id)
                     try:
-                        task.status = "failed"
+                        task.status = TaskStatus.FAILED
                         task.completed_at = datetime.now()
                         await task_repo.update(task)
                     except Exception:

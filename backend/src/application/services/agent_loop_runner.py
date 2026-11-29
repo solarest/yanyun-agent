@@ -21,6 +21,7 @@ from src.domain.repositories.session_message_repository import (
 )
 from src.application.services.task_completion_service import TaskCompletionService
 from src.domain.services.checkpoint_serializer import serialize_agent_state
+from src.infrastructure.agent.graph_invocation import invoke_graph
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ class AgentLoopRunner:
         try:
             # Step 2: 执行 graph
             await effective_event_emitter.emit(task.id, AgentEventType.TASK_STARTED, {})
-            result = await graph.ainvoke(initial_state, graph_config)
+            result = await invoke_graph(graph, initial_state, graph_config)
 
             # Save checkpoint after successful graph execution
             self._save_checkpoint(task.id, task_dir, result)
@@ -167,8 +168,6 @@ class AgentLoopRunner:
             )
 
         except GraphInterrupt:
-            # Persist checkpointer state (includes writes for Command(resume=))
-            self._save_checkpointer_to_file(task_dir)
             await self._lifecycle.handle_interrupt(
                 task=task,
                 session_id=session_id,
@@ -191,22 +190,6 @@ class AgentLoopRunner:
                 error=e,
                 event_emitter=effective_event_emitter,
             )
-
-    def _save_checkpointer_to_file(self, task_dir: str | None) -> None:
-        """Persist the checkpointer's full state (storage + writes) to file.
-
-        Called after GraphInterrupt so writes from interrupt() are captured.
-        """
-        if not self._file_storage or not task_dir:
-            return
-        try:
-            from src.infrastructure.agent.save_checkpoint_node import save_checkpoint_node
-            config = {"configurable": {
-                "checkpointer_file": str(Path(task_dir) / "checkpointer.json"),
-            }}
-            save_checkpoint_node({}, config)  # state not needed, only saves checkpointer
-        except Exception:
-            logger.exception("Failed to save checkpointer for task")
 
     def _save_checkpoint(self, task_id: str, task_dir: str | None, state: dict) -> None:
         """Save an AgentState checkpoint to file storage."""
