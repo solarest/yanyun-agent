@@ -1,18 +1,22 @@
 import asyncio
 from types import SimpleNamespace
 from typing import TypedDict
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from langchain_core.messages import AIMessageChunk
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.application.agent_loop.stream_event import StreamEventService
 from src.application.services.agent_loop_lifecycle import AgentLoopLifecycle
+from src.application.services.agent_loop_runner import AgentLoopRunner
 from src.application.services.session_file_storage import SessionFileStorage
 from src.application.services.task_completion_service import TaskCompletionService
+from src.domain.agent.entity import Agent
 from src.domain.task.entity import Task, TaskStatus
 from src.infrastructure.agent import graph_resume_manager as resumes
 from src.infrastructure.agent.file_backed_saver import FileBackedSaver
@@ -160,6 +164,67 @@ async def test_default_graph_complete_checkpoint_reconciles_history_and_closes_d
     ]
 
 
+@pytest.mark.parametrize("error", [None, "offline provider error"])
+async def test_reconnect_recovers_default_runners_result_before_database_commit(local, error):
+    class StopBeforeCommit(BaseException):
+        pass
+
+    calls = []
+
+    class OfflineModel:
+        async def astream(self, messages, **kwargs):
+            calls.append(messages)
+            if error:
+                raise RuntimeError(error)
+            yield AIMessageChunk(content="recorded answer")
+
+    AgentWorkflowBuilder.reset()
+    try:
+        async with local.sessions() as db:
+            runner = AgentLoopRunner(
+                agent_repo=SimpleNamespace(get_by_id=AsyncMock(return_value=Agent(name="Offline"))),
+                llm_provider=SimpleNamespace(create_chat_model=lambda **kwargs: OfflineModel()),
+                prompt_context=None,
+                message_repo=SQLiteSessionMessageRepository(db),
+                skill_repo=None,
+                task_repo=SQLiteTaskRepository(db),
+                session_repo=None,
+                event_emitter=local.events,
+                tool_registry=None,
+                workflow_builder=None,
+                task_completion_service=SimpleNamespace(finalize=AsyncMock(side_effect=StopBeforeCommit)),
+                file_storage=local.storage,
+            )
+            with pytest.raises(StopBeforeCommit):
+                await runner.run(
+                    agent_id="agent", session_id=local.item.session_id, task=local.item,
+                    content="local", model="offline", max_turns=3, workspace=str(local.directory),
+                    task_dir=str(local.directory),
+                )
+    finally:
+        AgentWorkflowBuilder.reset()
+
+    async with local.sessions() as db:
+        assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).status is TaskStatus.RUNNING
+        assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
+    await reconnect(local)
+    await reconnect(local)
+    async with local.sessions() as db:
+        item = await SQLiteTaskRepository(db).get_by_id(local.item.id)
+        history = await SQLiteSessionMessageRepository(db).list_by_session(item.session_id)
+    assert item.status is (TaskStatus.FAILED if error else TaskStatus.COMPLETED)
+    assert (item.result, item.error) == (None if error else "recorded answer", error)
+    assert [(m.role.value, m.content) for m in history] == [
+        ("user", "local"), ("assistant", error or "recorded answer"),
+    ]
+    recorded = [event["type"] for event in local.storage.read_events(local.directory)]
+    assert recorded.count("session:message:saved") == 1
+    assert recorded.count("task:failed" if error else "task:completed") == 1
+    assert len(calls) == 1
+    graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
+    assert (await graph.aget_state(config(local))).next == ()
+
+
 @pytest.mark.parametrize("last_node", ["context_compact", "tool_execute"])
 async def test_offline_reconnect_advances_local_work_then_waits_at_model(local, last_node):
     graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
@@ -180,6 +245,11 @@ async def test_offline_reconnect_advances_local_work_then_waits_at_model(local, 
     assert before.next == (
         ("save_checkpoint",) if last_node == "context_compact" else ("context_compact",)
     )
+    # Older runners could finish writing this debug file before committing the database.
+    local.storage.write_checkpoint(local.directory, {
+        "task_id": local.item.id, "is_complete": True, "should_end": True,
+        "current_turn": 2, "final_result": "debug output",
+    }, turn_number=2)
     await reconnect(local)
     fresh_graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
     assert (await fresh_graph.aget_state(cfg)).next == ("llm_call",)
