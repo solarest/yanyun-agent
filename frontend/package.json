@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "deps:graph": "node scripts/import-graph.mjs",
     "build": "tsc && vite build",
     "test": "node --test",
     "preview": "vite preview",
