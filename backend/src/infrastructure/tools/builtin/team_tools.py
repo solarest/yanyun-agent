@@ -270,7 +270,7 @@ async def assign_team_task(
             llm_provider = get_llm_provider()
             llm_settings = get_llm_settings()
 
-            from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
+            from src.infrastructure.agent import SQLiteAgentRepository
             agent_repo = SQLiteAgentRepository(member_db)
 
             member_runner = AgentLoopRunner(

@@ -12,8 +12,8 @@ from src.application.agent_loop.send_message import SendMessageUseCase
 from src.application.services.agent_loop_runner import AgentLoopRunner
 from src.application.services.session_title_generator import SessionTitleGenerator
 from src.application.services.task_completion_service import TaskCompletionService
+from src.infrastructure.agent import SQLiteAgentRepository
 from src.infrastructure.database.session import AsyncSessionLocal
-from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
 from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
 from src.infrastructure.repositories.sqlite_session_message_repo import (
     SQLiteSessionMessageRepository,

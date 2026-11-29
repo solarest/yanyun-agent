@@ -18,11 +18,11 @@ from src.domain.skills import ISkillRepository
 from src.domain.repositories.tool_registry import IToolRegistry
 from src.domain.interfaces.llm_provider import ILLMProvider
 from src.domain.interfaces.prompt_context_interface import PromptContextInterface
+from src.infrastructure.agent import SQLiteAgentRepository
 from src.infrastructure.agent.prompt_context_impl import PromptContextImpl
 from src.infrastructure.llm.config import LLMSettings
 from src.infrastructure.llm.llm_provider_impl import LLMProviderImpl
 from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
 from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
 from src.infrastructure.repositories.sqlite_session_message_repo import (
     SQLiteSessionMessageRepository,
@@ -239,7 +239,6 @@ def get_send_message_use_case(request: Request):
     from src.application.services.task_completion_service import TaskCompletionService
     from src.infrastructure.database.session import async_engine
     from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-    from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
     from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
     from src.infrastructure.repositories.sqlite_session_message_repo import (
         SQLiteSessionMessageRepository,
@@ -311,7 +310,6 @@ def get_task_management_use_case(
     """获取 Task 管理用例实例"""
     from src.application.tasks.management import TaskManagementUseCase
     from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-    from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
 
     task_repo = SQLiteTaskRepository(db)
     agent_repo = SQLiteAgentRepository(db)
@@ -359,7 +357,6 @@ def get_team_management_use_case(
     """获取 Team 管理用例实例"""
     from src.application.team.management import TeamManagementUseCase
     from src.infrastructure.repositories.sqlite_team_repo import SQLiteTeamRepository
-    from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
 
     return TeamManagementUseCase(
         team_repo=SQLiteTeamRepository(db),
@@ -377,7 +374,6 @@ def get_team_execution_use_case(request: Request):
     from src.application.team.execution import TeamExecutionUseCase
     from src.infrastructure.database.session import async_engine
     from src.infrastructure.repositories.sqlite_team_repo import SQLiteTeamRepository
-    from src.infrastructure.repositories.sqlite_agent_repo import SQLiteAgentRepository
     from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
     from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
     from src.infrastructure.repositories.sqlite_session_message_repo import (
