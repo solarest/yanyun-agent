@@ -37,7 +37,7 @@ check_prerequisites() {
     
     # 检查 Python
     if ! command -v python3 &> /dev/null; then
-        log_error "Python3 未安装,请先安装 Python 3.9+"
+        log_error "Python3 未安装,请先安装 Python 3.12+"
         exit 1
     fi
     PYTHON_VERSION=$(python3 --version | awk '{print $2}')
@@ -60,7 +60,7 @@ check_prerequisites() {
             log_info "使用 Homebrew 安装 Node.js..."
             brew install node
         else
-            log_error "请先安装 Node.js: https://nodejs.org/ 或使用 brew install node"
+            log_error "请先安装 Node.js 20+: https://nodejs.org/ 或使用 brew install node"
             exit 1
         fi
     fi
@@ -99,13 +99,8 @@ setup_frontend() {
     log_info "安装前端依赖..."
     cd "$FRONTEND_DIR"
     
-    if [ -d "node_modules" ]; then
-        log_warn "node_modules 已存在,将重新安装"
-        rm -rf node_modules package-lock.json
-    fi
-    
-    log_info "使用 npm 安装前端依赖..."
-    npm install
+    log_info "使用 npm ci 按 package-lock.json 安装前端依赖..."
+    npm ci
     
     log_info "前端依赖安装完成"
     cd "$PROJECT_ROOT"

@@ -35,7 +35,7 @@ WordLight Agent 适合希望将 Agent 身份、工具权限、会话状态和执
 ### 前置要求
 
 - Python 3.12+
-- Node.js 18+
+- Node.js 20+ 和 npm
 - 可访问至少一个 LLM Provider 的 API Key
 
 ### 安装与启动
@@ -107,22 +107,29 @@ graph LR
 
 ## 本地开发
 
+从仓库根目录进入后端目录，安装依赖、运行测试并启动开发服务。
+
 ```bash
-# 后端
 cd backend
 uv sync
+uv run pytest
+uv run ruff check --select F821 src tests scripts
 uv run uvicorn src.presentation.app:app --reload --port 8000
-uv run pytest tests/
-uv run ruff check src/
-uv run ruff format src/
-
-# 前端
-cd frontend
-npm install
-npm run dev
-npm run type-check
-npm run build
 ```
+
+从仓库根目录进入前端目录，按提交的锁文件安装依赖。生产构建包含 TypeScript 检查。
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run build
+npm run dev
+```
+
+单独运行前端类型检查可使用 `npm run type-check`。后端目录保留 `uv run ruff check src/` 和 `uv run ruff format src/` 两个开发命令。
+
+在仓库根目录运行 `python3 tests/test_setup.py` 可离线验证重复安装及依赖与锁文件不匹配时的行为。该测试在临时项目中执行实际的 `uv` 和 `npm`。
 
 架构所有权、已验证的重构和待决事项见[架构地图](docs/architecture/system-map.md)与[治理进度](docs/architecture/progress.md)。
 
