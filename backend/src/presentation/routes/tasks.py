@@ -1,6 +1,6 @@
 """表现层 - 任务 CRUD 路由"""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.application.dtos.approval_dto import ApprovalDecisionDTO
 from src.application.dtos.task_dto import (
@@ -197,6 +197,7 @@ async def submit_approval(
     task_id: str,
     dto: ApprovalDecisionDTO,
     registry: PendingApprovalRegistry = Depends(get_pending_approval_registry),
+    request: Request = None,
 ):
     """提交命令确认决策。
 
@@ -206,8 +207,7 @@ async def submit_approval(
     不存在对应待审批调用则返回 404。
     """
     # 校验待审批调用存在（中间件已登记）
-    exists = await registry.has(task_id, dto.toolCallId)
-    if not exists:
+    if not await registry.consume(task_id, dto.toolCallId):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
@@ -218,30 +218,15 @@ async def submit_approval(
             },
         )
 
-    # 清理待审批登记
-    await registry.remove(task_id, dto.toolCallId)
-
-    # 恢复图执行
-    from src.infrastructure.agent.graph_resume_manager import (
-        get_default_resume_manager,
-    )
     from src.application.services.session_file_storage import SessionFileStorage
-    from src.presentation.dependencies import get_task_repository
-
-    resume_mgr = get_default_resume_manager()
-    file_storage = SessionFileStorage()
-
-    # Create short-lived DB session for checkpoint resume fallback
+    from src.infrastructure.agent.graph_resume_manager import get_default_resume_manager
     from src.infrastructure.database.session import AsyncSessionLocal
-    from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
 
-    async with AsyncSessionLocal() as db:
-        task_repo = SQLiteTaskRepository(db)
-        resumed = await resume_mgr.resume(
-            task_id, dto.decision,
-            file_storage=file_storage,
-            task_repo=task_repo,
-        )
+    events = getattr(request.app.state, "event_service", None) if request is not None else None
+    resumed = await get_default_resume_manager().resume(
+        task_id, dto.decision, file_storage=SessionFileStorage(), sessions=AsyncSessionLocal,
+        tool_call_id=dto.toolCallId, event_emitter=events,
+    )
     if not resumed:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

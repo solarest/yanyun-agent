@@ -344,7 +344,8 @@ async def test_concurrent_cold_connections_acquire_one_execution_handle(disk, mo
     started, finish = asyncio.Event(), asyncio.Event()
     invocations = []
 
-    async def ainvoke(value, config):
+    async def ainvoke(value, config, *, interrupt_after):
+        assert interrupt_after == ["save_checkpoint"]
         invocations.append(config["configurable"]["thread_id"])
         started.set()
         await finish.wait()
@@ -353,7 +354,12 @@ async def test_concurrent_cold_connections_acquire_one_execution_handle(disk, mo
     monkeypatch.setattr(
         AgentWorkflowBuilder,
         "build_with_checkpointer",
-        lambda saver: SimpleNamespace(ainvoke=ainvoke),
+        lambda saver: SimpleNamespace(
+            ainvoke=ainvoke,
+            aget_state=AsyncMock(return_value=SimpleNamespace(
+                values={"current_turn": 1}, next=("save_checkpoint",), tasks=(),
+            )),
+        ),
     )
     app = app_with(get_event_service())
     resume = sse_stream._try_resume_task

@@ -46,7 +46,7 @@ class TaskCompletionService:
 
     def __init__(
         self,
-        message_repo: ISessionMessageRepository,
+        message_repo: Optional[ISessionMessageRepository],
         task_repo: Optional[ITaskRepository] = None,
         session_repo: Optional[ISessionRepository] = None,
         event_publisher: Optional[IEventPublisher] = None,
@@ -57,6 +57,10 @@ class TaskCompletionService:
         self.session_repo = session_repo
         self.event_publisher = event_publisher
         self._file_storage = file_storage
+
+    def with_repositories(self, messages, tasks, sessions) -> "TaskCompletionService":
+        """Bind the same notifications and file storage to a different database scope."""
+        return TaskCompletionService(messages, tasks, sessions, self.event_publisher, self._file_storage)
 
     async def finalize(
         self,
@@ -169,6 +173,8 @@ class TaskCompletionService:
 
         assistant_msg: Optional[SessionMessage] = None
         if persist_session_messages:
+            if self.message_repo is None:
+                raise ValueError("Persisting a chat turn requires a session message repository")
             user_msg = None
             if self._file_storage and task_dir is not None:
                 user_msg_data = self._file_storage.read_user_msg(task_dir)
@@ -377,3 +383,54 @@ class TaskCompletionService:
                 })
 
         return segments
+
+
+async def cancel_execution(
+    task_repo: Optional[ITaskRepository], task: Task, event_emitter: Optional[IEventEmitter],
+) -> None:
+    """处理 agent loop 取消"""
+    logger.info("Agent loop cancelled for task %s", task.id)
+    if task_repo:
+        task.status = TaskStatus.CANCELLED
+        task.completed_at = datetime.now()
+        task.error = "cancelled"
+        await task_repo.update(task)
+    if event_emitter:
+        await event_emitter.emit_phase_changed(
+            task.id,
+            "cancelled",
+            "thinking",
+            task.current_turn,
+        )
+        await event_emitter.emit(
+            task.id, AgentEventType.TASK_CANCELLED, {}
+        )
+
+
+async def fail_execution(
+    task_repo: Optional[ITaskRepository], task: Task, error: Exception, event_emitter: Optional[IEventEmitter],
+) -> None:
+    """处理 agent loop 失败"""
+    logger.exception("Agent loop failed for task %s: %s", task.id, error)
+    if task_repo:
+        try:
+            task.status = TaskStatus.FAILED
+            task.completed_at = datetime.now()
+            task.error = str(error)
+            await task_repo.update(task)
+        except Exception:
+            # DB 写入失败（如 session 处于 rollback 状态）不能吞掉终止事件，
+            # 否则前端会一直停留在"思考中"且无法继续对话
+            logger.exception(
+                "Failed to persist FAILED status for task %s", task.id
+            )
+    if event_emitter:
+        await event_emitter.emit_phase_changed(
+            task.id,
+            "failed",
+            "thinking",
+            task.current_turn,
+        )
+        await event_emitter.emit(
+            task.id, AgentEventType.TASK_FAILED, {"error": str(error)}
+        )

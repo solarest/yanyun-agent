@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -97,83 +96,31 @@ async def stream_events(task_id: str, request: Request):
 
 
 async def _try_resume_task(task_id: str, event_service, running_tasks) -> None:
-    """Try to resume a RUNNING task from checkpointer.json."""
-    from src.infrastructure.database.session import AsyncSessionLocal
-    from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
+    """Resume the local portion of an unowned RUNNING task from its stored checkpoint."""
     from src.application.services.session_file_storage import SessionFileStorage
-    from src.infrastructure.agent.file_backed_saver import FileBackedSaver
-    from src.infrastructure.agent.graph_invocation import invoke_graph
-    from src.infrastructure.agent.workflow_builder import AgentWorkflowBuilder
-    from src.domain.task.entity import TaskStatus
-    from langgraph.errors import GraphInterrupt
+    from src.infrastructure.agent.checkpoint_recovery import StoredCheckpoint
+    from src.infrastructure.agent.graph_resume_manager import get_default_resume_manager
+    from src.infrastructure.database.session import AsyncSessionLocal
 
     try:
-        async with AsyncSessionLocal() as db:
-            task_repo = SQLiteTaskRepository(db)
-            task = await task_repo.get_by_id(task_id)
-            if task is None or task.status != "running":
-                return
-
-            session_id = task.session_id
-            file_storage = SessionFileStorage()
-            task_dir = file_storage.base_path / session_id / task_id
-            ckpt_file = task_dir / "checkpointer.json"
-            meta_file = task_dir / "resume_meta.json"
-
-            if not ckpt_file.exists():
-                return
-
-            # Load checkpointer state and rebuild graph
-            saver = FileBackedSaver(file_path=str(ckpt_file), thread_id=task_id)
-            graph = AgentWorkflowBuilder.build_with_checkpointer(saver)
-
-            # Build config with event emitter for live streaming
-            config = {
-                "configurable": {
-                    "thread_id": task_id,
-                    "checkpoint_ns": "",
-                    "event_emitter": event_service,
-                    "llm_model": task.model if hasattr(task, 'model') else None,
-                    "session_id": session_id,
-                    "checkpointer_file": str(ckpt_file),
-                }
-            }
-
-            # Resume in background with task finalization
-            async def _run():
-                from datetime import datetime
-                try:
-                    result = await invoke_graph(graph, None, config)
-                    logger.info("SSE resume: task %s completed", task_id)
-                    # Update task status
-                    task.status = TaskStatus.COMPLETED
-                    task.completed_at = datetime.now()
-                    task.result = result.get("final_result") if isinstance(result, dict) else None
-                    await task_repo.update(task)
-                except GraphInterrupt:
-                    logger.info("SSE resume: task %s is waiting for a decision", task_id)
-                except Exception:
-                    logger.exception("SSE resume: task %s failed", task_id)
-                    try:
-                        task.status = TaskStatus.FAILED
-                        task.completed_at = datetime.now()
-                        await task_repo.update(task)
-                    except Exception:
-                        pass
-
-            # Other connections may have resumed the task during the DB lookup.
-            current = running_tasks.get(task_id)
-            if current is not None and not current.done():
-                return
-            handle = asyncio.create_task(_run())
-            running_tasks[task_id] = handle
-
-            def release(finished: asyncio.Task) -> None:
-                if running_tasks.get(task_id) is finished:
-                    running_tasks.pop(task_id)
-
-            handle.add_done_callback(release)
-            logger.info("SSE resume: started background execution for task %s", task_id)
-
+        checkpoint = await StoredCheckpoint.load(
+            task_id, AsyncSessionLocal, SessionFileStorage(), event_service,
+        )
     except Exception:
-        logger.exception("SSE resume: failed to start for task %s", task_id)
+        logger.exception("Could not load checkpoint for task %s", task_id)
+        return
+    if checkpoint is None or await get_default_resume_manager().owns(task_id):
+        return
+    # Other subscriptions can acquire this task during the lookup.
+    current = running_tasks.get(task_id)
+    if current is not None and not current.done():
+        return
+    event_service.set_task_dir(task_id, checkpoint.directory)
+    handle = asyncio.create_task(checkpoint.reconnect())
+    running_tasks[task_id] = handle
+
+    def release(finished: asyncio.Task) -> None:
+        if running_tasks.get(task_id) is finished:
+            running_tasks.pop(task_id)
+
+    handle.add_done_callback(release)

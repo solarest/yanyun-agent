@@ -12,14 +12,13 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from langgraph.errors import GraphInterrupt
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
-from src.domain.task.entity import TaskStatus
+from src.infrastructure.agent.checkpoint_recovery import StoredCheckpoint
 from src.infrastructure.agent.graph_invocation import invoke_graph
 
 logger = logging.getLogger(__name__)
@@ -43,6 +42,7 @@ class GraphResumeManager:
 
     def __init__(self) -> None:
         self._pending: dict[str, ResumeContext] = {}
+        self._running: dict[str, asyncio.Task | None] = {}
         self._lock = asyncio.Lock()
 
     async def register(self, task_id: str, ctx: ResumeContext) -> None:
@@ -61,145 +61,97 @@ class GraphResumeManager:
         async with self._lock:
             return self._pending.get(task_id)
 
-    async def remove(self, task_id: str) -> None:
+    async def remove(self, task_id: str, *, expected: ResumeContext | None = None) -> None:
         """移除恢复上下文（图执行完成或取消后调用）。"""
         async with self._lock:
+            if expected is not None and self._pending.get(task_id) is not expected:
+                return
             if self._pending.pop(task_id, None):
                 logger.info(
                     "GraphResumeManager: removed task_id=%s", task_id
                 )
 
+    async def owns(self, task_id: str) -> bool:
+        """Whether a live decision or resumption already owns this execution."""
+        async with self._lock:
+            return task_id in self._pending or task_id in self._running
+
     async def resume(
-        self, task_id: str, decision: str,
-        file_storage=None, task_repo=None,
+        self, task_id: str, decision: str, file_storage=None, task_repo=None,
+        *, tool_call_id: str | None = None, sessions=None, event_emitter=None,
     ) -> bool:
-        """恢复暂停的图执行。
-
-        以 Command(resume=decision) 重新调用 graph.ainvoke()，
-        在后台 asyncio.Task 中运行直到完成或再次中断。
-
-        如果内存中无上下文（进程重启后），回退到 checkpoint 文件恢复。
-
-        Returns:
-            True 如果找到并启动了恢复；False 如果没有待恢复的上下文。
-        """
-        ctx = await self.get(task_id)
-        if ctx is not None:
-            return await self._resume_from_context(task_id, decision, ctx)
-
-        # Fallback: checkpoint-based resume after process restart
-        if file_storage is not None:
-            return await self._resume_from_checkpoint(
-                task_id, decision, file_storage, task_repo,
-            )
-
-        logger.warning(
-            "GraphResumeManager: no pending context for task_id=%s", task_id
-        )
-        return False
-
-    async def _resume_from_context(self, task_id: str, decision: str, ctx) -> bool:
-        """Resume using in-memory ResumeContext."""
-        async def _resume_loop():
-            current_config = ctx.config
-            current_config["configurable"]["thread_id"] = task_id
-            should_cleanup = True
-
-            try:
-                logger.info(
-                    "GraphResumeManager: resuming task_id=%s with decision=%s",
-                    task_id, decision,
-                )
-                result = await invoke_graph(ctx.graph, Command(resume=decision), current_config)
-                logger.info(
-                    "GraphResumeManager: task_id=%s completed, result keys=%s",
-                    task_id, list(result.keys()) if result else "None",
-                )
-                if ctx.on_complete:
-                    await ctx.on_complete(result)
-
-            except GraphInterrupt:
-                logger.info(
-                    "GraphResumeManager: task_id=%s interrupted again, "
-                    "re-registering for next decision", task_id
-                )
-                ctx.config = current_config
-                await self.register(task_id, ctx)
-                should_cleanup = False
-
-            except asyncio.CancelledError:
-                logger.info("GraphResumeManager: task_id=%s resume cancelled", task_id)
-            except Exception as exc:
-                logger.exception(
-                    "GraphResumeManager: task_id=%s resume failed", task_id
-                )
-                if ctx.on_failure:
-                    try:
-                        await ctx.on_failure(exc)
-                    except Exception:
-                        logger.exception("Failed to record resume failure for task %s", task_id)
-            finally:
-                if should_cleanup:
-                    await self.remove(task_id)
-
-        asyncio.create_task(_resume_loop())
-        return True
-
-    async def _resume_from_checkpoint(
-        self, task_id: str, decision: str, file_storage, task_repo,
-    ) -> bool:
-        """Resume from checkpointer.json after process restart.
-
-        Loads checkpointer state from file, rebuilds the graph with
-        FileBackedSaver, and resumes with Command(resume=decision).
-        """
-        from src.infrastructure.agent.file_backed_saver import FileBackedSaver
-
+        """Resume a registered context or load its checkpoint using the caller's storage."""
+        async with self._lock:
+            if task_id in self._running:
+                return False
+            self._running[task_id] = None
+            previous = self._pending.get(task_id)
         try:
-            task = await task_repo.get_by_id(task_id) if task_repo else None
-            if task is None:
-                logger.warning("CheckpointResume: task %s not found", task_id)
-                return False
-
-            session_id = task.session_id
-            task_dir = file_storage.base_path / session_id / task_id
-            ckpt_file = task_dir / "checkpointer.json"
-
-            if not ckpt_file.exists():
-                logger.warning("CheckpointResume: no checkpointer.json for %s", task_id)
-                return False
-
-            saver = FileBackedSaver(file_path=str(ckpt_file), thread_id=task_id)
-            from src.infrastructure.agent.workflow_builder import AgentWorkflowBuilder
-            graph = AgentWorkflowBuilder.build_with_checkpointer(saver)
-
-            config = {
-                "configurable": {
-                    "thread_id": task_id,
-                    "checkpoint_ns": "",
-                    "checkpointer_file": str(ckpt_file),
-                }
-            }
-
-            async def complete(result):
-                task.status = TaskStatus.FAILED if result.get("error") else TaskStatus.COMPLETED
-                task.completed_at = datetime.now()
-                task.result = result.get("final_result")
-                task.error = result.get("error")
-                await task_repo.update(task)
-
-            async def fail(error):
-                task.status = TaskStatus.FAILED
-                task.completed_at = datetime.now()
-                task.error = str(error)
-                await task_repo.update(task)
-
-            context = ResumeContext(graph, config, task_id, session_id, complete, fail)
-            return await self._resume_from_context(task_id, decision, context)
-
+            ctx = previous
+            if ctx is None:
+                if file_storage is None:
+                    return False
+                checkpoint = await StoredCheckpoint.load(
+                    task_id, sessions, file_storage, event_emitter, task_repo=task_repo,
+                )
+                if checkpoint is None:
+                    return False
+                ctx = ResumeContext(
+                    graph=checkpoint.graph, config=checkpoint.config, task_id=task_id,
+                    session_id=checkpoint.session_id, on_complete=checkpoint.finalize,
+                    on_failure=checkpoint.finalize,
+                )
+            value = decision
+            if tool_call_id is not None:
+                state = await ctx.graph.aget_state(ctx.config)
+                ids = [
+                    item.id for task in state.tasks for item in task.interrupts
+                    if isinstance(item.value, dict) and item.value.get("taskId") == task_id
+                    and item.value.get("toolCallId") == tool_call_id
+                ]
+                if len(ids) != 1:
+                    return False
+                value = {ids[0]: decision}
+            async with self._lock:
+                if self._pending.get(task_id) is not previous:
+                    return False
+                self._pending[task_id] = ctx
+                self._running[task_id] = asyncio.create_task(self._run(ctx, Command(resume=value)))
+            return True
         except Exception:
-            logger.exception("CheckpointResume: failed for task %s", task_id)
+            logger.exception("Could not load a pending decision for task %s", task_id)
             return False
+        finally:
+            if self._running.get(task_id) is None:
+                self._running.pop(task_id, None)
+
+    async def _run(self, ctx: ResumeContext, command: Command) -> None:
+        task_id = ctx.task_id
+        keep_pending = False
+        try:
+            ctx.config["configurable"]["thread_id"] = task_id
+            result = await invoke_graph(ctx.graph, command, ctx.config)
+            if ctx.on_complete:
+                await ctx.on_complete(result)
+        except GraphInterrupt:
+            logger.info("Task %s interrupted again and awaits its next decision", task_id)
+            if self._pending.get(task_id) is ctx:
+                await self.register(task_id, ctx)
+            keep_pending = True
+        except asyncio.CancelledError:
+            logger.info("Resumption of task %s was cancelled", task_id)
+            raise
+        except Exception as exc:
+            logger.exception("Graph resumption failed for task %s", task_id)
+            if ctx.on_failure:
+                try:
+                    await ctx.on_failure(exc)
+                except Exception:
+                    logger.exception("Could not record resumption failure for task %s", task_id)
+        finally:
+            if not keep_pending:
+                await self.remove(task_id, expected=ctx)
+            self._running.pop(task_id, None)
 
 
 # ── 进程级共享单例 ─────────────────────────────────────────────

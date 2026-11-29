@@ -71,8 +71,8 @@ def observe_resumptions(manager, monkeypatch):
         await register(task_id, context)
         registered.put_nowait(context)
 
-    async def record_finished(task_id):
-        await remove(task_id)
+    async def record_finished(task_id, **kwargs):
+        await remove(task_id, **kwargs)
         finished.set()
 
     monkeypatch.setattr(manager, "register", record_registration)

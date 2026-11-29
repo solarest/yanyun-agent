@@ -23,23 +23,31 @@ class PendingApprovalRegistry:
     """
 
     def __init__(self) -> None:
-        self._futures: dict[tuple[str, str], None] = {}  # key → None 标记
+        self._pending: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
 
     async def register(self, task_id: str, tool_call_id: str) -> None:
         """登记一个待确认调用（非阻塞——不再创建 Future）。"""
         async with self._lock:
-            self._futures[(task_id, tool_call_id)] = None  # None 标记"已登记"
+            self._pending.add((task_id, tool_call_id))
 
     async def has(self, task_id: str, tool_call_id: str) -> bool:
         """检查是否存在待确认调用。"""
         async with self._lock:
-            return (task_id, tool_call_id) in self._futures
+            return (task_id, tool_call_id) in self._pending
+
+    async def consume(self, task_id: str, tool_call_id: str) -> bool:
+        """Take one registered decision exactly once across overlapping submissions."""
+        async with self._lock:
+            key = (task_id, tool_call_id)
+            if key not in self._pending:
+                return False
+            self._pending.remove(key)
+            return True
 
     async def remove(self, task_id: str, tool_call_id: str) -> None:
         """移除待确认调用登记。"""
-        async with self._lock:
-            self._futures.pop((task_id, tool_call_id), None)
+        await self.consume(task_id, tool_call_id)
 
 
 class SessionApprovalStore:

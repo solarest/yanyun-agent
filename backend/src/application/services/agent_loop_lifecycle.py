@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from langgraph.errors import GraphInterrupt
 
 from src.domain.aggregates.task.task import TaskStatus
-from src.domain.entities.event_types import AgentEventType
+from src.application.services.task_completion_service import cancel_execution, fail_execution
 
 if TYPE_CHECKING:
     from src.domain.aggregates.task.task import Task
@@ -53,8 +53,6 @@ class AgentLoopLifecycle:
         task_dir: Optional[str] = None,
     ) -> None:
         """处理正常完成的 graph 执行"""
-        from pathlib import Path
-
         await self._task_completion_service.finalize(
             task=task,
             session_id=session_id,
@@ -89,18 +87,26 @@ class AgentLoopLifecycle:
 
         resume_mgr = get_default_resume_manager()
 
-        async def _on_resume_complete(result: dict) -> None:
-            try:
-                await self.handle_normal_completion(
-                    task=task,
-                    session_id=session_id,
-                    result=result,
-                    event_emitter=event_emitter,
-                    persist_session_messages=persist_session_messages,
-                    task_dir=task_dir,
-                )
-            except Exception as exc:
-                await self.handle_failure(task, exc, event_emitter)
+        from src.infrastructure.repositories.message_repositories import background_task_completion
+
+        async def _finish_resume(outcome: dict | Exception) -> None:
+            async with background_task_completion(self._task_repo, self._task_completion_service) as (repo, service):
+                active = task
+                if repo is not self._task_repo:
+                    active = await repo.get_by_id(task.id)
+                    if active is None or active.status != TaskStatus.RUNNING:
+                        return
+                if isinstance(outcome, Exception):
+                    await fail_execution(repo, active, outcome, event_emitter)
+                    return
+                try:
+                    await service.finalize(
+                        task=active, session_id=session_id, result=outcome, event_emitter=event_emitter,
+                        persist_session_messages=persist_session_messages,
+                        task_dir=Path(task_dir) if task_dir else None,
+                    )
+                except Exception as exc:
+                    await fail_execution(repo, active, exc, event_emitter)
 
         await resume_mgr.register(
             task.id,
@@ -109,7 +115,8 @@ class AgentLoopLifecycle:
                 config=config,
                 task_id=task.id,
                 session_id=session_id,
-                on_complete=_on_resume_complete,
+                on_complete=_finish_resume,
+                on_failure=_finish_resume,
             ),
         )
 
@@ -123,23 +130,7 @@ class AgentLoopLifecycle:
         task: Task,
         event_emitter: Optional[IEventEmitter],
     ) -> None:
-        """处理 agent loop 取消"""
-        logger.info("Agent loop cancelled for task %s", task.id)
-        if self._task_repo:
-            task.status = TaskStatus.CANCELLED
-            task.completed_at = datetime.now()
-            task.error = "cancelled"
-            await self._task_repo.update(task)
-        if event_emitter:
-            await event_emitter.emit_phase_changed(
-                task.id,
-                "cancelled",
-                "thinking",
-                task.current_turn,
-            )
-            await event_emitter.emit(
-                task.id, AgentEventType.TASK_CANCELLED, {}
-            )
+        await cancel_execution(self._task_repo, task, event_emitter)
 
     async def handle_failure(
         self,
@@ -147,27 +138,4 @@ class AgentLoopLifecycle:
         error: Exception,
         event_emitter: Optional[IEventEmitter],
     ) -> None:
-        """处理 agent loop 失败"""
-        logger.exception("Agent loop failed for task %s: %s", task.id, error)
-        if self._task_repo:
-            try:
-                task.status = TaskStatus.FAILED
-                task.completed_at = datetime.now()
-                task.error = str(error)
-                await self._task_repo.update(task)
-            except Exception:
-                # DB 写入失败（如 session 处于 rollback 状态）不能吞掉终止事件，
-                # 否则前端会一直停留在"思考中"且无法继续对话
-                logger.exception(
-                    "Failed to persist FAILED status for task %s", task.id
-                )
-        if event_emitter:
-            await event_emitter.emit_phase_changed(
-                task.id,
-                "failed",
-                "thinking",
-                task.current_turn,
-            )
-            await event_emitter.emit(
-                task.id, AgentEventType.TASK_FAILED, {"error": str(error)}
-            )
+        await fail_execution(self._task_repo, task, error, event_emitter)

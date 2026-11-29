@@ -28,8 +28,12 @@ class SessionFileStorage:
 
     # ── task directory ──────────────────────────────────────────────
 
-    def find_task_dir(self, session_id: str, task_id: str) -> Path | None:
-        """Locate an existing event log within this session's task/sub-agent tree."""
+    def find_task_dir(
+        self, session_id: str, task_id: str, *, artifact: str = "events.jsonl",
+    ) -> Path | None:
+        """Locate a task by its existing artifact, including nested sub-agents."""
+        if Path(artifact).name != artifact:
+            return None
         if any(not part or Path(part).name != part or part == ".." for part in (session_id, task_id)):
             return None
         session_dir = self.base_path / session_id
@@ -39,7 +43,8 @@ class SessionFileStorage:
         while groups:
             group = groups.pop()
             directory = group / task_id
-            if not directory.is_symlink() and (directory / "events.jsonl").is_file():
+            file = directory / artifact
+            if not directory.is_symlink() and not file.is_symlink() and file.is_file():
                 return directory
             for nested in group.glob("*/sub_agents"):
                 if not nested.is_symlink() and not nested.parent.is_symlink() and nested.is_dir():
