@@ -17,6 +17,7 @@ from src.application.services.agent_loop_runner import AgentLoopRunner
 from src.application.services.session_file_storage import SessionFileStorage
 from src.application.services.task_completion_service import TaskCompletionService
 from src.domain.agent.entity import Agent
+from src.domain.entities.tool import RegisteredTool, ToolPolicy, ToolResult
 from src.domain.task.entity import Task, TaskStatus
 from src.infrastructure.agent import graph_resume_manager as resumes
 from src.infrastructure.agent.file_backed_saver import FileBackedSaver
@@ -31,7 +32,9 @@ from src.infrastructure.repositories.sqlite_session_message_repo import (
     SQLiteSessionMessageRepository,
 )
 from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-from src.infrastructure.tools.confirmation.store import PendingApprovalRegistry
+from src.infrastructure.tools.confirmation.pipeline import build_default_pipeline
+from src.infrastructure.tools.confirmation.store import PendingApprovalRegistry, SessionApprovalStore
+from src.infrastructure.tools.register.registry import ToolRegistry
 from src.presentation import dependencies
 from src.presentation.routes import sse_stream, tasks
 
@@ -380,17 +383,7 @@ async def test_explicit_approval_resumes_current_call_once_and_closes_correctly(
     assert set(local.entered) == set(local.exited)
 
 
-async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
-    from src.domain.entities.tool import RegisteredTool
-    from src.infrastructure.tools.confirmation.pipeline import build_default_pipeline
-    from src.infrastructure.tools.confirmation.store import SessionApprovalStore
-    from src.infrastructure.tools.register.registry import ToolRegistry
-
-    registry = PendingApprovalRegistry()
-    tools = ToolRegistry(build_default_pipeline(registry, SessionApprovalStore()))
-    shell = AsyncMock()
-    tools.register(RegisteredTool(name="shell", description="", func=shell))
-
+async def pause_default_tool_step(local, tools, calls):
     class LocalModel:
         async def astream(self, messages, config):
             yield AIMessageChunk(content="Decision recorded")
@@ -400,18 +393,28 @@ async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
         llm=LocalModel(), tool_registry=tools, session_id=local.item.session_id,
         event_emitter=local.events,
     )
-    tool = {"name": "shell", "id": "preview", "args": {"command": "echo preview > note.txt"}}
     graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
     await graph.aupdate_state(
         cfg,
         {
-            "task_id": local.item.id, "messages": [AIMessage(content="", tool_calls=[tool])],
-            "pending_tool_calls": [{"id": tool["id"], "name": tool["name"], "input": tool["args"]}],
+            "task_id": local.item.id, "messages": [AIMessage(content="", tool_calls=calls)],
+            "pending_tool_calls": [
+                {"id": call["id"], "name": call["name"], "input": call["args"]} for call in calls
+            ],
             "current_turn": 1, "max_turns": 3, "should_end": False,
         },
         as_node="llm_call",
     )
-    pause = await graph.ainvoke(None, cfg)
+    return graph, cfg, await graph.ainvoke(None, cfg)
+
+
+async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
+    registry = PendingApprovalRegistry()
+    tools = ToolRegistry(build_default_pipeline(registry, SessionApprovalStore()))
+    shell = AsyncMock()
+    tools.register(RegisteredTool(name="shell", description="", func=shell))
+    tool = {"name": "shell", "id": "preview", "args": {"command": "echo preview > note.txt"}}
+    graph, cfg, pause = await pause_default_tool_step(local, tools, [tool])
     assert pause["__interrupt__"][0].value["toolCallId"] == "preview"
     path = local.directory / "checkpointer.json"
     before = path.read_bytes()
@@ -438,6 +441,68 @@ async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
     assert not await registry.has(local.item.id, "preview")
     async with local.sessions() as db:
         assert (await SQLiteTaskRepository(db).get_by_id(local.item.id)).status is TaskStatus.COMPLETED
+        history = await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id)
+        assert [message.content for message in history] == ["local", "Decision recorded"]
+
+
+@pytest.mark.parametrize(
+    "first_decision, shell_calls, first_error",
+    [("deny", [], "user_denied"), ("allow_once", ["echo preview > first.txt"], None)],
+)
+async def test_default_tool_step_processes_each_card_and_tool_once(
+    local, first_decision, shell_calls, first_error
+):
+    registry = PendingApprovalRegistry()
+    tools = ToolRegistry(build_default_pipeline(registry, SessionApprovalStore()))
+    shell = AsyncMock(return_value=ToolResult(output="local preview"))
+    lookup = AsyncMock(return_value=ToolResult(output="read locally"))
+    tools.register(RegisteredTool(name="shell", description="", func=shell, policy=ToolPolicy()))
+    tools.register(RegisteredTool(name="lookup", description="", func=lookup, policy=ToolPolicy()))
+    card_ids = ["first", "second"]
+    calls = [
+        {"name": "shell", "id": key, "args": {"command": f"echo preview > {key}.txt"}}
+        for key in card_ids
+    ]
+    calls.insert(1, {"name": "lookup", "id": "read", "args": {}})
+    graph, cfg, pause = await pause_default_tool_step(local, tools, calls)
+    assert pause["__interrupt__"][0].value["toolCallId"] == "first"
+    lookup.assert_awaited_once()
+    await register_live_graph(local, graph, cfg)
+    task_id = local.item.id
+    async with approval_client(local, registry) as client:
+        first = await client.post("approvals", json={"toolCallId": "first", "decision": first_decision})
+        assert first.status_code == 200
+        if handle := local.manager._running.get(task_id):
+            await asyncio.wait_for(handle, 3)
+        async with local.sessions() as db:
+            assert (await SQLiteTaskRepository(db).get_by_id(task_id)).status is TaskStatus.RUNNING
+            assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
+        persisted_graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
+        pending = await persisted_graph.aget_state(config(local))
+        assert [it.value["toolCallId"] for t in pending.tasks for it in t.interrupts] == ["second"]
+        assert not await registry.has(task_id, "first")
+        assert await registry.has(task_id, "second")
+        lookup.assert_awaited_once()
+        assert [call.args[0]["command"] for call in shell.await_args_list] == shell_calls
+        second = await client.post("approvals", json={"toolCallId": "second", "decision": "deny"})
+        assert second.status_code == 200
+        await wait_for_completion(local)
+    snapshot = await graph.aget_state(cfg)
+    assert snapshot.next == ()
+    results = snapshot.values["tool_results"]
+    assert [results[key]["error"] for key in card_ids] == [first_error, "user_denied"]
+    assert results["read"]["output"] == "read locally"
+    assert [call.args[0]["command"] for call in shell.await_args_list] == shell_calls
+    lookup.assert_awaited_once()
+    for key in card_ids:
+        assert not await registry.has(task_id, key)
+    events = local.storage.read_events(local.directory)
+    assert sorted(
+        e["data"]["toolCallId"] for e in events if e["type"] == "tool:confirmation_required"
+    ) == card_ids
+    assert [e["type"] for e in events].count("task:completed") == 1
+    async with local.sessions() as db:
+        assert (await SQLiteTaskRepository(db).get_by_id(task_id)).status is TaskStatus.COMPLETED
         history = await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id)
         assert [message.content for message in history] == ["local", "Decision recorded"]
 
