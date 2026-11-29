@@ -583,3 +583,24 @@ async def test_reused_assistant_id_cannot_republish_an_existing_file(sessions, s
             )
             assert stored.content == "original"
     assert (directory / stored.tool_results[0]["full_result_ref"]).read_text() == "original"
+
+
+async def test_recovered_reply_can_be_the_newest_message_after_a_later_session_edit(sessions, chat):
+    from src.application.agent_loop.session_management import SessionManagementUseCase
+    from src.domain.session import SessionStatus
+
+    original, _, _, _, finalize, read = chat
+    async with sessions() as db:
+        messages = SQLiteSessionMessageRepository(db)
+        reply = await messages.add(SessionMessage(
+            session_id=original.session_id, task_id=original.id, role=SessionMessageRole.ASSISTANT,
+            content="Already saved",
+        ))
+        management = SessionManagementUseCase(SQLiteSessionRepository(db), messages)
+        edited = await management.update_session(original.session_id, title="Chosen", status="archived")
+    await finalize({"final_result": "Retry"})
+    await finalize({"final_result": "Repeat"})
+    task, session, _ = await read()
+    assert (task.result, task.completed_at) == (reply.content, reply.created_at)
+    assert (session.message_count, session.last_message_preview) == (edited.message_count + 1, reply.content)
+    assert (session.title, session.status, session.updated_at) == ("Chosen", SessionStatus.ARCHIVED, edited.updated_at)

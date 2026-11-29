@@ -78,6 +78,7 @@ class SessionModel(Base):
     status = Column(String(20), nullable=False, default="active")
     message_count = Column(Integer, nullable=False, default=0)
     last_message_preview = Column(String(200), nullable=False, default="")
+    last_message_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime, nullable=True)
 

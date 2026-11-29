@@ -48,19 +48,9 @@ class SessionManagementUseCase:
         title: Optional[str] = None,
         status: Optional[str] = None,
     ) -> Optional[Session]:
-        session = await self.session_repo.get_by_id(session_id)
-        if not session:
-            return None
-
-        if title is not None:
-            session.title = title
-        if status is not None:
-            session.status = SessionStatus(status)
-
-        from datetime import datetime
-
-        session.updated_at = datetime.now()
-        return await self.session_repo.update(session)
+        return await self.session_repo.update_details(
+            session_id, title=title, status=SessionStatus(status) if status is not None else None,
+        )
 
     async def delete_session(self, session_id: str) -> bool:
         await self.message_repo.remove_by_session(session_id)

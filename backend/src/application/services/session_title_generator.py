@@ -7,6 +7,7 @@ import logging
 from typing import Optional
 
 from src.domain.interfaces.llm_provider import ILLMProvider
+from src.domain.session.entity import Session
 from src.domain.repositories.session_repository import ISessionRepository
 
 logger = logging.getLogger(__name__)
@@ -70,17 +71,9 @@ class SessionTitleGenerator:
             if len(title) > 30:
                 title = title[:30].rstrip()
 
-            # 更新会话标题
-            session = await self.session_repo.get_by_id(session_id)
-            if session and not session.title:  # 只在还没有标题时更新
-                session.title = title
-                await self.session_repo.update(session)
-                logger.info("Generated session title: %s", title)
-
         except Exception as e:
             logger.exception("Failed to generate session title: %s", e)
-            # 如果生成失败，使用默认的截取方式
-            session = await self.session_repo.get_by_id(session_id)
-            if session and not session.title:
-                session.auto_title(user_message)
-                await self.session_repo.update(session)
+            title = Session.title_from_message(user_message)
+
+        if await self.session_repo.set_generated_title(session_id, title):
+            logger.info("Generated session title: %s", title)

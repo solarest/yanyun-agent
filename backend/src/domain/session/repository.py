@@ -2,9 +2,10 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from datetime import datetime
 from typing import List, Optional
 
-from src.domain.session.entity import Session
+from src.domain.session.entity import Session, SessionStatus
 from src.domain.session.message import SessionMessage
 
 
@@ -25,6 +26,40 @@ class ISessionRepository(ABC):
     async def update(self, session: Session) -> Session:
         """更新会话"""
         pass
+
+    async def record_message(
+        self, session_id: str, content: str, *, message_time: datetime | None = None,
+    ) -> Optional[Session]:
+        """Record a message using the existing entity operations."""
+        session = await self.get_by_id(session_id)
+        if session is None:
+            return None
+        session.update_metadata(content, message_time=message_time)
+        return await self.update(session)
+
+    async def update_details(
+        self, session_id: str, *, title: str | None = None, status: SessionStatus | None = None,
+    ) -> Optional[Session]:
+        """Apply only the requested session settings."""
+        session = await self.get_by_id(session_id)
+        if session is None:
+            return None
+        if title is not None:
+            session.title = title
+        if status is not None:
+            session.status = status
+        now = datetime.now()
+        session.updated_at = max(now, session.updated_at) if session.updated_at else now
+        return await self.update(session)
+
+    async def set_generated_title(self, session_id: str, title: str) -> bool:
+        """Fill the title only if the session still has none."""
+        session = await self.get_by_id(session_id)
+        if session is None or session.title:
+            return False
+        session.title = title
+        await self.update(session)
+        return True
 
     @abstractmethod
     async def remove(self, session_id: str) -> bool:

@@ -316,11 +316,10 @@ class TaskCompletionService:
         if self.task_repo:
             await self.task_repo.update(task)
 
-        if persist_session_messages and self.session_repo:
-            session = await self.session_repo.get_by_id(session_id)
-            if session:
-                session.update_metadata(assistant_content, message_time=completed_at)
-                await self.session_repo.update(session)
+        if assistant_msg is not None and self.session_repo:
+            await self.session_repo.record_message(
+                session_id, assistant_msg.content, message_time=assistant_msg.created_at,
+            )
 
         return assistant_msg
 

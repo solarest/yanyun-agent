@@ -137,6 +137,20 @@ def init_db():
 
     # 轻量列迁移：兼容旧库（避免重建数据库）
     _ensure_column(
+        table="sessions", column="last_message_at", column_def="DATETIME",
+        initialize="""
+            UPDATE sessions SET last_message_at = CASE
+                WHEN message_count = (SELECT count(*) FROM session_messages WHERE session_id = sessions.id)
+                THEN COALESCE((
+                    SELECT CASE WHEN substr(m.content, 1, 100) = sessions.last_message_preview THEN m.created_at END
+                    FROM session_messages AS m WHERE m.session_id = sessions.id
+                    ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+                ), updated_at)
+                ELSE updated_at END
+            WHERE message_count > 0
+        """,
+    )
+    _ensure_column(
         table="skills",
         column="file_path",
         column_def="VARCHAR(500) DEFAULT ''",
@@ -153,11 +167,14 @@ def init_db():
     )
 
 
-def _ensure_column(table: str, column: str, column_def: str) -> None:
+def _ensure_column(table: str, column: str, column_def: str, *, initialize: str | None = None) -> None:
     """若表已存在但缺少指定列，则 ALTER TABLE 追加（SQLite 兼容）。"""
     from sqlalchemy import text
 
     with sync_engine.connect() as conn:
+        if initialize:
+            # A second starting process must observe both the column and its initial values.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
         existing_cols = {row[1] for row in rows}
         if not existing_cols:
@@ -166,4 +183,6 @@ def _ensure_column(table: str, column: str, column_def: str) -> None:
         if column not in existing_cols:
             conn.execute(
                 text(f"ALTER TABLE {table} ADD COLUMN {column} {column_def}"))
+            if initialize:
+                conn.exec_driver_sql(initialize)
             conn.commit()

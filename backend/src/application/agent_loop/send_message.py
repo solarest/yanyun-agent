@@ -223,15 +223,9 @@ class SendMessageUseCase:
             else:
                 user_msg = await self.message_repo.add(user_msg)
 
-            # 3. Update Session metadata
-            session = await self.session_repo.get_by_id(session_id)
-            if session:
-                session.update_metadata(content)
-                if session.message_count == 1 and self.title_generator:
-                    asyncio.create_task(
-                        self.title_generator.generate(session_id, content)
-                    )
-                await self.session_repo.update(session)
+            session = await self.session_repo.record_message(session_id, content, message_time=user_msg.created_at)
+            if session and session.message_count == 1 and self.title_generator:
+                asyncio.create_task(self.title_generator.generate(session_id, content))
 
         if self.event_publisher and not is_sub_agent:
             await self.event_publisher.publish(TaskCreated(

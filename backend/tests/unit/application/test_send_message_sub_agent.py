@@ -24,15 +24,15 @@ class FakeAgentRepository:
 class FakeSessionRepository:
     def __init__(self) -> None:
         self.get_calls = 0
-        self.update_calls = 0
+        self.record_calls = 0
 
     async def get_by_id(self, _session_id: str):
         self.get_calls += 1
         return None
 
-    async def update(self, session):
-        self.update_calls += 1
-        return session
+    async def record_message(self, session_id, content, *, message_time=None):
+        self.record_calls += 1
+        return None
 
 
 class FakeMessageRepository:
@@ -215,7 +215,7 @@ async def test_sub_agent_execute_reuses_task_and_passes_runtime_state() -> None:
     assert result["user_message"] is None
     assert task_repo.added_tasks == []
     assert message_repo.saved_messages == []
-    assert session_repo.get_calls == 0
+    assert session_repo.get_calls == session_repo.record_calls == 0
 
     # type: ignore[attr-defined]
     run_kwargs = use_case.loop_runner.run.call_args.kwargs
