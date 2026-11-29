@@ -7,13 +7,16 @@
 """
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Dict, List
+from weakref import WeakValueDictionary
 
 from src.application.dtos.event_dto import SSEEventDTO
 from src.domain.entities.event_types import AgentEventType
 from src.domain.services import IEventEmitter
+from src.domain.task.entity import Task
 
 
 class StreamEventService(IEventEmitter):
@@ -26,18 +29,35 @@ class StreamEventService(IEventEmitter):
         self,
         file_storage=None,
         chunk_flush_size: int = 10,
+        load_task: Callable[[str], Awaitable[Task | None]] | None = None,
     ):
         self._file_storage = file_storage
+        self._load_task = load_task
         self._task_dirs: Dict[str, Path] = {}
         self._subscribers: Dict[str, List[asyncio.Queue]] = defaultdict(list)
         self._sequences: Dict[str, int] = defaultdict(int)
-        self._chunk_buffers: Dict[str, List[SSEEventDTO]] = defaultdict(list)
-        self._locks: Dict[str, asyncio.Lock] = {}
+        self._chunk_buffers: Dict[str, deque[SSEEventDTO]] = defaultdict(deque)
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._chunk_flush_size = chunk_flush_size
 
     def set_task_dir(self, task_id: str, task_dir: Path) -> None:
         """Register the file storage directory for a task."""
+        if self._task_dirs.get(task_id) == task_dir:
+            return
+        if self._file_storage is not None:
+            records = self._file_storage.read_events(task_dir)
+            disk_sequence = max((int(record["seq"]) for record in records), default=0)
+            self._sequences[task_id] = max(self._sequences.get(task_id, 0), disk_sequence)
         self._task_dirs[task_id] = task_dir
+
+    async def _locate_task(self, task_id: str) -> None:
+        if self._file_storage is None or self._load_task is None:
+            return
+        task = await self._load_task(task_id)
+        if task is not None and task.session_id and task_id not in self._task_dirs:
+            directory = self._file_storage.find_task_dir(task.session_id, task.id)
+            if directory is not None:
+                self.set_task_dir(task_id, directory)
 
     def remove_task_dir(self, task_id: str) -> None:
         """Remove the registered task directory (cleanup to prevent memory leak)."""
@@ -50,7 +70,7 @@ class StreamEventService(IEventEmitter):
             self._locks[task_id] = lock
         return lock
 
-    async def _save_event(self, task_id: str, event: SSEEventDTO) -> None:
+    def _save_event(self, task_id: str, event: SSEEventDTO) -> None:
         task_dir = self._task_dirs.get(task_id)
         if task_dir is None:
             return
@@ -62,29 +82,11 @@ class StreamEventService(IEventEmitter):
             "data": event.data,
         })
 
-    async def _save_events(self, task_id: str, events: List[SSEEventDTO]) -> None:
-        if not events:
-            return
-        task_dir = self._task_dirs.get(task_id)
-        if task_dir is None:
-            return
-        if self._file_storage is None:
-            return
-        for event in events:
-            self._file_storage.append_event(task_dir, {
-                "seq": int(event.id),
-                "type": event.event_type,
-                "data": event.data,
-            })
-
-    async def _flush_chunks_locked(self, task_id: str) -> None:
-        buffered = self._chunk_buffers.get(task_id, [])
-        if not buffered:
-            return
-
-        chunks = list(buffered)
-        self._chunk_buffers[task_id].clear()
-        await self._save_events(task_id, chunks)
+    def _flush_chunks_locked(self, task_id: str) -> None:
+        chunks = self._chunk_buffers.get(task_id)
+        while chunks:
+            self._save_event(task_id, chunks[0])
+            chunks.popleft()
 
     async def emit(self, task_id: str, event_type: str, payload: Dict[str, Any]) -> None:
         """发射事件 — 从任何 Node 或 UseCase 调用
@@ -95,6 +97,8 @@ class StreamEventService(IEventEmitter):
             payload: 事件载荷
         """
         async with self._get_lock(task_id):
+            if task_id not in self._task_dirs and task_id not in self._sequences:
+                await self._locate_task(task_id)
             self._sequences[task_id] += 1
             seq = self._sequences[task_id]
 
@@ -103,10 +107,10 @@ class StreamEventService(IEventEmitter):
             if event.event_type == AgentEventType.LLM_CHUNK:
                 self._chunk_buffers[task_id].append(event)
                 if len(self._chunk_buffers[task_id]) >= self._chunk_flush_size:
-                    await self._flush_chunks_locked(task_id)
+                    self._flush_chunks_locked(task_id)
             else:
-                await self._flush_chunks_locked(task_id)
-                await self._save_event(task_id, event)
+                self._flush_chunks_locked(task_id)
+                self._save_event(task_id, event)
 
         event_json = event.model_dump_json()
         for queue in list(self._subscribers.get(task_id, [])):
@@ -190,57 +194,28 @@ class StreamEventService(IEventEmitter):
                 del self._subscribers[task_id]
 
     async def get_all_events(self, task_id: str) -> List[str]:
-        """获取任务的所有事件 (SSE 首次连接回放)
-
-        Args:
-            task_id: 任务 ID
-
-        Returns:
-            事件 JSON 字符串列表
-        """
-        async with self._get_lock(task_id):
-            await self._flush_chunks_locked(task_id)
-
-        task_dir = self._task_dirs.get(task_id)
-        if task_dir is None or self._file_storage is None:
-            return []
-
-        raw_events = self._file_storage.read_events(task_dir)
-        return [
-            SSEEventDTO(
-                id=str(e["seq"]),
-                event_type=e["type"],
-                data=e.get("data", {}),
-                timestamp=e.get("timestamp", ""),
-            ).model_dump_json()
-            for e in raw_events
-        ]
+        """获取任务的所有事件。"""
+        return await self._read_events(task_id)
 
     async def get_events_after(self, task_id: str, last_event_id: str) -> List[str]:
-        """获取指定序列号之后的事件 (断线重连补发)
+        """获取指定序列号之后的事件。"""
+        return await self._read_events(task_id, int(last_event_id))
 
-        Args:
-            task_id: 任务 ID
-            last_event_id: 最后接收的事件 ID
-
-        Returns:
-            事件 JSON 字符串列表
-        """
+    async def _read_events(self, task_id: str, last_seq: int | None = None) -> List[str]:
         async with self._get_lock(task_id):
-            await self._flush_chunks_locked(task_id)
-
-        task_dir = self._task_dirs.get(task_id)
-        if task_dir is None or self._file_storage is None:
-            return []
-
-        last_seq = int(last_event_id)
-        raw_events = self._file_storage.read_events(task_dir, last_event_id=last_seq)
-        return [
-            SSEEventDTO(
-                id=str(e["seq"]),
-                event_type=e["type"],
-                data=e.get("data", {}),
-                timestamp=e.get("timestamp", ""),
-            ).model_dump_json()
-            for e in raw_events
-        ]
+            if task_id not in self._task_dirs:
+                await self._locate_task(task_id)
+            self._flush_chunks_locked(task_id)
+            directory = self._task_dirs.get(task_id)
+            if directory is None or self._file_storage is None:
+                return []
+            records = self._file_storage.read_events(directory, last_event_id=last_seq)
+            return [
+                SSEEventDTO(
+                    id=str(record["seq"]),
+                    event_type=record["type"],
+                    data=record.get("data", {}),
+                    timestamp=record.get("timestamp", ""),
+                ).model_dump_json()
+                for record in sorted(records, key=lambda record: record["seq"])
+            ]

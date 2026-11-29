@@ -25,6 +25,16 @@ async def stream_events(task_id: str, request: Request):
     4. 从队列读取新事件（跳过已回放的）
     """
     event_service = request.app.state.event_service
+    running_tasks = getattr(request.app.state, "running_tasks", {})
+
+    def has_execution() -> bool:
+        handle = running_tasks.get(task_id)
+        return handle is not None and not handle.done()
+
+    try:
+        last_seq = max(0, int(request.headers.get("last-event-id", "0")))
+    except ValueError:
+        last_seq = 0
 
     def format_sse(event_json: str) -> str:
         """将 JSON 格式的事件转换为 SSE 协议字符串"""
@@ -39,15 +49,12 @@ async def stream_events(task_id: str, request: Request):
 
     async def event_generator():
         queue = await event_service.subscribe(task_id)
-        max_replayed_seq = 0
+        max_replayed_seq = last_seq
 
         try:
             # === 1. 回放已有事件 ===
-            last_event_id = request.headers.get("last-event-id")
-            if last_event_id:
-                existing_events = await event_service.get_events_after(
-                    task_id, last_event_id
-                )
+            if last_seq:
+                existing_events = await event_service.get_events_after(task_id, str(last_seq))
             else:
                 existing_events = await event_service.get_all_events(task_id)
 
@@ -59,7 +66,8 @@ async def stream_events(task_id: str, request: Request):
                 yield format_sse(event_json)
 
             # === 2. 尝试恢复 RUNNING 任务的 graph 执行 ===
-            await _try_resume_task(task_id, event_service)
+            if not has_execution():
+                await _try_resume_task(task_id, event_service, running_tasks)
 
             # === 3. 实时事件流（跳过已回放的） ===
             while True:
@@ -70,6 +78,7 @@ async def stream_events(task_id: str, request: Request):
                     event_data = json.loads(event_json)
                     seq = int(event_data.get("id", "0"))
                     if seq > max_replayed_seq:
+                        max_replayed_seq = seq
                         yield format_sse(event_json)
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
@@ -87,7 +96,7 @@ async def stream_events(task_id: str, request: Request):
     )
 
 
-async def _try_resume_task(task_id: str, event_service) -> None:
+async def _try_resume_task(task_id: str, event_service, running_tasks) -> None:
     """Try to resume a RUNNING task from checkpointer.json."""
     from src.infrastructure.database.session import AsyncSessionLocal
     from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
@@ -152,7 +161,18 @@ async def _try_resume_task(task_id: str, event_service) -> None:
                     except Exception:
                         pass
 
-            asyncio.create_task(_run())
+            # Other connections may have resumed the task during the DB lookup.
+            current = running_tasks.get(task_id)
+            if current is not None and not current.done():
+                return
+            handle = asyncio.create_task(_run())
+            running_tasks[task_id] = handle
+
+            def release(finished: asyncio.Task) -> None:
+                if running_tasks.get(task_id) is finished:
+                    running_tasks.pop(task_id)
+
+            handle.add_done_callback(release)
             logger.info("SSE resume: started background execution for task %s", task_id)
 
     except Exception:

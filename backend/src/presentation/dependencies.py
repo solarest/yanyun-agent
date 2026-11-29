@@ -70,7 +70,13 @@ def get_agent_use_case(
 def get_event_service() -> StreamEventService:
     """获取事件服务实例"""
     from src.application.services.session_file_storage import SessionFileStorage
-    return StreamEventService(file_storage=SessionFileStorage())
+    from src.infrastructure.database.session import AsyncSessionLocal
+
+    async def load_task(task_id: str):
+        async with AsyncSessionLocal() as db:
+            return await SQLiteTaskRepository(db).get_by_id(task_id)
+
+    return StreamEventService(file_storage=SessionFileStorage(), chunk_flush_size=5, load_task=load_task)
 
 
 

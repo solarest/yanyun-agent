@@ -104,11 +104,8 @@ def create_app() -> FastAPI:
     init_db()
 
     # 全局共享的 StreamEventService（SSE 事件需要单例以共享订阅）
-    from src.application.agent_loop.stream_event import StreamEventService
-    from src.application.services.session_file_storage import SessionFileStorage
-
-    app.state.event_service = StreamEventService(
-        file_storage=SessionFileStorage(), chunk_flush_size=5)
+    from src.presentation.dependencies import get_event_service
+    app.state.event_service = get_event_service()
 
     # 全局状态
     app.state.running_tasks = {}  # task_id -> asyncio.Task

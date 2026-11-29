@@ -1,10 +1,12 @@
 """Session file storage service for process state persistence."""
 
 import json
+import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class SessionFileStorage:
@@ -25,6 +27,24 @@ class SessionFileStorage:
         self.base_path = Path(base_path)
 
     # ── task directory ──────────────────────────────────────────────
+
+    def find_task_dir(self, session_id: str, task_id: str) -> Path | None:
+        """Locate an existing event log within this session's task/sub-agent tree."""
+        if any(not part or Path(part).name != part or part == ".." for part in (session_id, task_id)):
+            return None
+        session_dir = self.base_path / session_id
+        if session_dir.is_symlink():
+            return None
+        groups = [session_dir]
+        while groups:
+            group = groups.pop()
+            directory = group / task_id
+            if not directory.is_symlink() and (directory / "events.jsonl").is_file():
+                return directory
+            for nested in group.glob("*/sub_agents"):
+                if not nested.is_symlink() and not nested.parent.is_symlink() and nested.is_dir():
+                    groups.append(nested)
+        return None
 
     def create_task_dir(self, session_id: str, task_id: str) -> Path:
         """Create the task directory structure. Idempotent."""
@@ -57,9 +77,14 @@ class SessionFileStorage:
     def append_event(self, task_dir: Path, event: dict) -> None:
         """Append an event dict as a JSON line to events.jsonl."""
         event_with_ts = {**event, "timestamp": datetime.now(UTC).isoformat()}
-        line = json.dumps(event_with_ts, ensure_ascii=False)
-        with open(task_dir / "events.jsonl", "a") as f:
-            f.write(line + "\n")
+        line = json.dumps(event_with_ts, ensure_ascii=False).encode("utf-8") + b"\n"
+        with (task_dir / "events.jsonl").open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    # Keep the original bytes even when a crash interrupted the previous line.
+                    line = b"\n" + line
+            stream.write(line)
 
     def read_events(
         self, task_dir: Path, last_event_id: int | None = None
@@ -70,15 +95,32 @@ class SessionFileStorage:
             return []
 
         events: list[dict] = []
-        with open(events_path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+        # Decode one physical line at a time. A torn UTF-8 character must not
+        # keep valid neighboring records from replaying. Reading never repairs the file.
+        with events_path.open("rb") as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip():
                     continue
-                event = json.loads(line)
-                if last_event_id is not None and event.get("seq", 0) <= last_event_id:
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        raise TypeError("invalid event type")
+                    if isinstance(event.get("seq"), str):
+                        event["seq"] = int(event["seq"])
+                    if (
+                        type(event.get("seq")) is not int
+                        or not isinstance(event.get("data", {}), dict)
+                        or not isinstance(event.get("timestamp", ""), str)
+                    ):
+                        raise TypeError("invalid event fields")
+                except (TypeError, ValueError) as exc:
+                    logger.warning(
+                        "Skipping damaged event in %s at line %d (%s)", events_path,
+                        line_number, type(exc).__name__,
+                    )
                     continue
-                events.append(event)
+                if last_event_id is None or event["seq"] > last_event_id:
+                    events.append(event)
         return events
 
     # ── user message ─────────────────────────────────────────────────
