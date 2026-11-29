@@ -298,13 +298,6 @@ export const TeamExecutionPage: React.FC = () => {
     setLeaderSegments((prev) => [...prev, seg]);
   }, []);
 
-  const updateLastLeaderSegment = useCallback((updater: (seg: TimelineSegment) => TimelineSegment) => {
-    setLeaderSegments((prev) => {
-      if (prev.length === 0) return prev;
-      return [...prev.slice(0, -1), updater(prev[prev.length - 1])];
-    });
-  }, []);
-
   const appendLeaderText = useCallback((chunk: string) => {
     setLeaderSegments((prev) => {
       const last = prev[prev.length - 1];
@@ -381,7 +374,7 @@ export const TeamExecutionPage: React.FC = () => {
   }, []);
 
   // ── Stream binding ──
-  const bindMemberStream = useCallback((agentId: string, taskId: string, agentName: string) => {
+  const bindMemberStream = useCallback((agentId: string, taskId: string) => {
     memberStreamsRef.current.get(agentId)?.disconnect();
     const stream = new AgentEventStream('', taskId);
     memberStreamsRef.current.set(agentId, stream);
@@ -476,7 +469,7 @@ export const TeamExecutionPage: React.FC = () => {
         next.set(p.agent_id, { agentId: p.agent_id, agentName: mName, status: 'busy', taskId: p.task_id, taskDescription: p.description, segments: [{ type: 'system', content: `📥 收到任务:\n${p.description || ''}` }] });
         return next;
       });
-      if (p.task_id) bindMemberStream(p.agent_id, p.task_id, mName);
+      if (p.task_id) bindMemberStream(p.agent_id, p.task_id);
     });
     ls.on('team:task:reported', (p: any) => {
       const mName = regularMembersRef.current.find((m) => m.agent_id === p.agent_id)?.agent_name || p.agent_id;
@@ -547,7 +540,6 @@ export const TeamExecutionPage: React.FC = () => {
     setFinalResult(''); runningRef.current = false;
     activeClarifyIdRef.current = null; setActiveClarifyId(null);
 
-    const leaderName = leader?.agent_name || 'Leader';
     setLeaderSegments([{ type: 'system', content: `开始执行: ${goal}` }]);
 
     const result = await executeTeam(id, goal.trim());
