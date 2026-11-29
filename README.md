@@ -124,8 +124,7 @@ npm run type-check
 npm run build
 ```
 
-> [!NOTE]
-> 当前测试基线中，`backend/tests/unit/infrastructure/llm/test_token_counter.py` 仍引用已移除的 `src.infrastructure.llm.middleware.token_counter` 模块，运行完整 pytest 收集会在该处失败；这与 README 和启动流程无关。
+架构所有权、已验证的重构和待决事项见[架构地图](docs/architecture/system-map.md)与[治理进度](docs/architecture/progress.md)。
 
 ## 项目状态与反馈
 

@@ -1,0 +1,56 @@
+# 系统与所有权地图
+
+WordLight 的用户在浏览器管理 Agent、技能和团队，发送消息、观察工具执行，并从持久化历史重新进入任务。这里记录 `d97df09` 的运行时入口和所有权，[设计总览](../../design/0_outline.md)覆盖产品设想，[OpenSpec](../../openspec/specs)保存已确立的行为规范。
+
+```mermaid
+flowchart LR
+  UI["React pages / hooks"] --> HTTP["FastAPI routes"]
+  UI --> SSE["EventSource"]
+  SSE --> Events["StreamEventService"]
+  HTTP --> Use["Agent / session / team use cases"]
+  Use --> Runner["AgentLoopRunner"]
+  Runner --> Graph["LangGraph WorkflowBuilder"]
+  Graph --> Model["LLM provider registry"]
+  Graph --> Tool["ToolRegistry + 执行中间件"]
+  Use --> Repo["SQLAlchemy repositories / SQLite"]
+  Runner --> Files["SessionFileStorage / checkpoint saver"]
+  Events --> Files
+```
+
+| 范围 | 权威状态与边界 | 已查到的偏离或约束 |
+| --- | --- | --- |
+| UI 与设计 | React Router 在 App.tsx 注册 10 条业务路径和根重定向；index.css 与 Tailwind 配置提供主题、按钮和输入组件样式。 | 创建/编辑重复选择工具。不同页面的头像色盘和团队状态展示要分别核对。 |
+| 业务模型 | Agent 管理七份配置文本；Task、Session/SessionMessage、Team/Member、Skill、Memory 各有子域。AgentLoopRunner 编排一次执行。 | 相似状态类的 reducer 语义有差异，消息删除和同 ID 替换是压缩契约。 |
+| 接口与状态流 | routes 暴露 HTTP；StreamEventService 发布 task 事件；useChat 和 useSessionService 管理运行中增量与持久消息。 | 慎保 segments、旧消息回退、冒号事件名和 SSE 连字符事件名。 |
+| 数据访问 | SQLite 存元数据、终态消息；任务目录保存事件、检查点、待提交输入和长工具输出。运行任务表、订阅者和审批记录在进程内。 | 任务重启、回放、重复终结和旧数据库迁移要分别验证。 |
+| 配置、错误及观测 | LLMSettings、provider registry、模型工厂处理供应商配置；图的错误处理器、工具中间件和传输层处理各自错误。FastAPI 启动装配日志。 | 每次建模与进程缓存的设置读取需追踪；外部调用须用替身做验证。 |
+| 身份与权限 | 命令审批、工具注册/选择、执行上下文在执行层生效。 | 用户身份、租户授权、远端部署不可由工具审批推断，新增策略须产品决策。 |
+| 工具链 | 后端 pyproject.toml、pytest、Ruff；前端 npm 锁文件、tsc、Vite；setup/bootstrap 提供本地安装和服务管理。 | 严格类型检查基线失败；运行完整应用会执行数据库初始化。 |
+
+## 状态读写与恢复边界
+
+| 数据 | 写入者 | 读者与时效 |
+| --- | --- | --- |
+| Agent 七文件与版本 | AgentManagementUseCase → SQLiteAgentRepository。配置列为 identity、soul、agents、bootstrap、memory、tools、user 的 Markdown。 | Prompt、配置 API、团队成员及子 Agent 装配。Agent.memory_md 与可检索的 Memory 记录具有不同语义。 |
+| Session、Task 与 SessionMessage | 常规 SendMessageUseCase 建 Task、写 user_msg.json、更新会话元数据，TaskCompletionService 生成终态回复、segments 与事件。 | list/detail API 返回 SQLite 历史。useSessionService 保存消息数组，useChat 应用实时增量，session:message:saved 携带持久结果。子 Agent 共享会话但跳过普通用户/助手消息对。 |
+| 事件与序号 | StreamEventService 持有进程内序号、订阅队列与缓冲，SessionFileStorage 追加 events.jsonl。 | SSE 先订阅再回放，Last-Event-ID 用于增量；重启时内存目录映射和序号丢失是已复现的缺口。 |
+| 图与检查点 | 正常执行使用进程级 MemorySaver，自定义 saver 用于磁盘恢复。任务目录的 checkpointer.json 保存 storage、writes、blobs；turn_NNN.json 是另一个调试快照。 | GraphResumeManager 和 SSE 的磁盘恢复路径。生产 AgentState 的 add_messages 按 ID 替换、支持 RemoveMessage，另一份列表拼接定义不能替代该契约。 |
+| 文件与目录 | SQLite 固定在 backend/app.db。SessionFileStorage 的默认目录相对于启动时 cwd；技能 ZIP 解包在 backend/storage/skills/<uuid>，路径存在 Skill 表。 | 任务工作区来自 Task.workspace；团队文件浏览使用团队工作区。路径迁移会影响旧记录。启动 init_db 会移除旧 sse_events 表，验证只使用临时数据。 |
+| 任务运行、取消与审批 | app.state.running_tasks 关联 asyncio.Task。审批登记和图恢复上下文均为进程内对象。 | HTTP 取消、审批和断线重连分别消费。工具选择、命令分类、批准决定各有不同的授权作用。 |
+| 团队与子任务 | 团队、成员和会话元数据落 SQLite；协作队列属于一次执行。成员任务有自己的数据库会话，子事件附带 sub_task_id 转发到父流。 | 团队执行页合并成员进度，聊天页按主/子任务区分回放。team_messages 已建表，扫描未见业务读写。 |
+| UI 草稿及恢复 | 创建/编辑表单各自持有草稿。聊天使用 activeTaskState，团队执行使用 activeTeamExecution 和过期时间。 | 页面刷新、手动回放和断线重连优先级有差异。旧消息缺 segments 时用 content 回退。 |
+
+## 依赖图与技术方案
+
+前端 TypeScript 解析器在初次扫描中解析 64 个源文件和 136 条内部静态导入/导出，包含类型引用，未检出环。入口连 presentation；presentation 连 application、domain 和 infrastructure；application 连 infrastructure 与 domain；infrastructure 连 domain。主要的额外依赖位于直接请求接口的页面及组件。Vite 服务代理 /api，REST 通过 Axios，SSE 通过 EventSource。这两种传输分别承担请求响应与长连接。
+
+后端 Python AST 扫描涵盖绝对导入、相对导入与函数体内的延迟导入。排除 TYPE_CHECKING 分支，未展开框架回调、动态加载和 Python 的隐式包初始化。批次 A/F 工作区快照有 262 个模块和 572 条显式运行时边。domain 无向外层的直接导入。除了 presentation 的装配依赖，较重的反向边集中于 application 创建 SQLite/工具/图基础设施，以及基础设施回调到 application 和 presentation。模块顶层静态导入未形成环；计入函数内导入后要处理以下四组。
+
+| 环 | 当前依赖原因 | 验证边界 |
+| --- | --- | --- |
+| database.session ↔ models.agent_model / team_model | ORM 模型依赖 session 中的 Base；init_db 反向导入以注册表。 | 保持旧表名/列/外键与可复用的 SQLAlchemy metadata，在临时数据库验证。 |
+| workflow_builder ↔ save_checkpoint_node | 默认图组装节点，节点反向读取全局 saver。 | 由实际执行的图提供 saver，验证缓存、自定义图及多任务隔离。 |
+| send_message → runner → context → sub_agent_runtime → send_message | 运行时注入子 Agent 的用例与数据库会话工厂。 | 子任务共享 workspace、使用独立会话并可取消；组装层所有权需要单独验证。 |
+| team_tools ↔ presentation.dependencies | 团队工具通过 HTTP 依赖装配器查询运行资源，而装配器注册团队工具。 | 团队工具与 HTTP 入口应在同一组合根获取依赖；验证实际注册及 leader/member 串联。 |
+
+LangGraph 管理循环、消息 reducer 与压缩；LangChain 适配器及 provider registry 对接模型。工具通过注册表、中间件、命令确认管线执行。SQLAlchemy 提供同步初始化和异步请求连接；文件存储保留长输出和可回放状态。Python 后端集成主要由 pytest 覆盖；严格 TS 配置是前端构建的一部分。未发现仓库内 CI 工作流的基线。已选治理方案与保留的差异见[决策记录](decisions.md)。
