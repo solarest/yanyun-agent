@@ -139,15 +139,37 @@ def init_db():
     _ensure_column(
         table="sessions", column="last_message_at", column_def="DATETIME",
         initialize="""
-            UPDATE sessions SET last_message_at = CASE
-                WHEN message_count = (SELECT count(*) FROM session_messages WHERE session_id = sessions.id)
-                THEN COALESCE((
-                    SELECT CASE WHEN substr(m.content, 1, 100) = sessions.last_message_preview THEN m.created_at END
-                    FROM session_messages AS m WHERE m.session_id = sessions.id
-                    ORDER BY m.created_at DESC, m.id DESC LIMIT 1
-                ), updated_at)
-                ELSE updated_at END
-            WHERE message_count > 0
+            WITH history AS (
+                SELECT session_id, task_id, role, created_at, substr(content, 1, 100) AS preview,
+                       count(*) OVER (PARTITION BY session_id) AS stored_count,
+                       row_number() OVER (PARTITION BY session_id ORDER BY created_at DESC, id DESC) AS recency
+                FROM session_messages
+            )
+            UPDATE sessions AS s SET last_message_at = COALESCE((
+                SELECT CASE
+                    WHEN latest.stored_count = s.message_count AND latest.preview = s.last_message_preview
+                    THEN latest.created_at
+                    -- Older workers could save a turn before they projected its assistant.
+                    WHEN latest.stored_count = s.message_count + 1 AND latest.role = 'assistant'
+                         AND task.status IN ('running', 'paused')
+                         AND prior.role = 'user' AND prior.task_id = latest.task_id
+                         AND prior.created_at < latest.created_at AND prior.preview = s.last_message_preview
+                         -- An unaccounted input, including one with the same preview, may be newer.
+                         AND NOT EXISTS (
+                             SELECT 1 FROM tasks AS other WHERE other.session_id = s.id AND other.id <> task.id
+                             AND (other.status NOT IN ('completed', 'failed') OR NOT EXISTS (
+                                 SELECT 1 FROM history AS input WHERE input.session_id = s.id
+                                 AND input.task_id = other.id AND input.role = 'user'
+                             ))
+                         )
+                    THEN prior.created_at
+                END
+                FROM history AS latest
+                LEFT JOIN history AS prior ON prior.session_id = s.id AND prior.recency = 2
+                LEFT JOIN tasks AS task ON task.id = latest.task_id AND task.session_id = s.id
+                WHERE latest.session_id = s.id AND latest.recency = 1
+            ), s.updated_at)
+            WHERE s.message_count > 0
         """,
     )
     _ensure_column(

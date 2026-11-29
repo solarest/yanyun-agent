@@ -288,3 +288,79 @@ async def test_original_five_method_session_port_can_be_injected_into_message_se
         assert await port.record_message("missing", "Question") is None
         assert await port.update_details("missing", title="Chosen") is None
         assert not await port.set_generated_title("missing", "Automatic")
+
+
+@pytest.mark.parametrize("layout", ["single-turn", "completed-history", "deferred-same-preview"])
+async def test_upgrade_recovers_a_saved_reply_after_an_edit(tmp_path, monkeypatch, layout):
+    from dataclasses import replace
+    from sqlalchemy import create_engine
+    from src.application.services.session_file_storage import SessionFileStorage
+    from src.application.services.task_completion_service import TaskCompletionService
+    from src.domain.session import SessionMessage, SessionMessageRole
+    from src.infrastructure.database import session as database
+    from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
+
+    path = tmp_path / "upgrade.db"
+    engine = create_engine(f"sqlite:///{path}")
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "sync_engine", engine)
+    storage = SessionFileStorage(str(tmp_path / "sessions"))
+    database.init_db()
+
+    async def save_unfinished_turn(sent, reply, messages):
+        # Older workers could commit the pair before updating the task and its session.
+        task_id = sent["task_id"]
+        await messages.save_turn(
+            replace(sent["user_message"], task_id=task_id),
+            SessionMessage(session_id="chat", task_id=task_id, role=SessionMessageRole.ASSISTANT, content=reply),
+        )
+
+    try:
+        async with factory() as db:
+            chats = SQLiteSessionRepository(db)
+            messages = SQLiteSessionMessageRepository(db)
+            tasks = SQLiteTaskRepository(db)
+            sender = SendMessageUseCase(chats, messages, tasks, file_storage=storage)
+            await chats.add(Session(id="chat", agent_id="agent"))
+            if layout != "single-turn":
+                first = await sender.execute("agent", "chat", "Previous question")
+                if layout == "completed-history":
+                    await TaskCompletionService(messages, tasks, chats, file_storage=storage).finalize(
+                        task=await tasks.get_by_id(first["task_id"]), session_id="chat",
+                        task_dir=storage.base_path / "chat" / first["task_id"], result={"final_result": "Earlier reply"},
+                    )
+                else:
+                    await save_unfinished_turn(first, "Earlier reply", messages)
+            sent = await sender.execute("agent", "chat", "Question")
+            await save_unfinished_turn(sent, "Recorded answer", messages)
+            if layout == "deferred-same-preview":
+                await sender.execute("agent", "chat", "Question")
+            before = await SessionManagementUseCase(chats, messages).update_session("chat", title="Chosen", status="archived")
+
+        # Remove the new field so startup reads exactly the pre-upgrade session schema.
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE sessions DROP COLUMN last_message_at")
+        database.init_db()
+        database.init_db()
+        async with factory() as db:
+            chats = SQLiteSessionRepository(db)
+            messages = SQLiteSessionMessageRepository(db)
+            tasks = SQLiteTaskRepository(db)
+            task = await tasks.get_by_id(sent["task_id"])
+            completion = TaskCompletionService(messages, tasks, chats, file_storage=storage)
+            for _ in range(2):
+                await completion.finalize(
+                    task=task, session_id="chat", task_dir=storage.base_path / "chat" / task.id,
+                    result={"final_result": "Retry"},
+                )
+            after = await chats.get_by_id("chat")
+            history = await messages.list_by_session("chat")
+            assert task.result == history[-1].content == "Recorded answer"
+            expected_preview = "Question" if layout == "deferred-same-preview" else "Recorded answer"
+            assert after.last_message_preview == expected_preview
+            assert after.message_count == before.message_count + 1
+            assert (after.title, after.status, after.updated_at) == (before.title, before.status, before.updated_at)
+    finally:
+        await async_engine.dispose()
+        engine.dispose()
