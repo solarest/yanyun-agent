@@ -32,8 +32,10 @@ flowchart LR
 | 数据 | 写入者 | 读者与时效 |
 | --- | --- | --- |
 | Agent 七文件与版本 | AgentManagementUseCase → SQLiteAgentRepository。配置列为 identity、soul、agents、bootstrap、memory、tools、user 的 Markdown。 | Prompt、配置 API、团队成员及子 Agent 装配。Agent.memory_md 与可检索的 Memory 记录具有不同语义。 |
-| Session、Task 与 SessionMessage | 常规 SendMessageUseCase 建 Task、写 user_msg.json、更新会话元数据，TaskCompletionService 生成终态回复、segments 与事件。 | list/detail API 返回 SQLite 历史。useSessionService 保存消息数组，useChat 应用实时增量，session:message:saved 携带持久结果。子 Agent 共享会话但跳过普通用户/助手消息对。 |
-| 事件与序号 | StreamEventService 持有进程内序号、订阅队列与缓冲，SessionFileStorage 追加 events.jsonl。 | SSE 先订阅再回放，Last-Event-ID 用于增量；重启时按所属会话定位现有日志，从有效最大序号继续。 |
+| Session、Task 与 SessionMessage | SendMessageUseCase 建 Task、写 user_msg.json 并登记用户输入。TaskCompletionService 取得同一任务的终结权后，在同一 SQLite 事务中保存任务、消息对和会话摘要。 | list/detail API 返回 SQLite 历史。useSessionService 保存消息数组，useChat 应用实时增量，session:message:saved 携带持久结果。子 Agent 共享会话但跳过普通用户/助手消息对。 |
+| HTTP 与后台数据库会话 | 请求依赖管理发送阶段的会话。后台图和团队执行在各自协程内打开、关闭同库会话；图装配和审批登记后释放已结束写入所留下的只读事务。 | 模型等待、人工审批、任务退出和取消分别有连接池检查。自动标题用独立短事务写入。直接传入的仓储由调用方管理。 |
+| 事件与序号 | StreamEventService 持有进程内序号、订阅队列与缓冲，SessionFileStorage 追加 events.jsonl。团队组长和成员在首次发事件前准备各自的日志。 | SSE 先订阅再回放，Last-Event-ID 用于增量；重启时按所属会话定位现有日志，从有效最大序号继续。 |
+| 会话计数、预览和设置 | SQLite 会话仓储按消息创建时间原子更新计数与预览。内部 `last_message_at` 排序消息，`updated_at` 还记录手工编辑。自动标题只填空值，显式编辑按字段写入。 | 列表仍按会话活动时间排序。旧库历史与计数和预览吻合时，取末条消息时间。如果能辨认同一在途任务的一问一答和未更新的预览，则取该问题的时间。证据不足时沿用旧活动时间。 |
 | 图与检查点 | 正常执行使用进程级 MemorySaver，自定义 saver 用于磁盘恢复。任务目录的 checkpointer.json 保存 storage、writes、blobs；turn_NNN.json 是另一个调试快照。 | GraphResumeManager 和 SSE 的磁盘恢复路径。生产 AgentState 的 add_messages 按 ID 替换、支持 RemoveMessage，另一份列表拼接定义不能替代该契约。 |
 | 文件与目录 | SQLite 固定在 backend/app.db。SessionFileStorage 的默认目录相对于启动时 cwd；技能 ZIP 解包在 backend/storage/skills/<uuid>，路径存在 Skill 表。 | 任务工作区来自 Task.workspace；团队文件浏览使用团队工作区。路径迁移会影响旧记录。启动 init_db 会移除旧 sse_events 表，验证只使用临时数据。 |
 | 任务运行、取消与审批 | app.state.running_tasks 关联 asyncio.Task。审批登记和图恢复上下文均为进程内对象。 | HTTP 取消、审批和断线重连分别消费。工具选择、命令分类、批准决定各有不同的授权作用。 |
@@ -67,17 +69,17 @@ LangGraph 管理循环、消息 reducer 与压缩；LangChain 适配器及 provi
 
 | 领域 | 权威入口、消费者与保留差异 |
 | --- | --- |
-| 页面与样式 | 路由覆盖 Agent 列表、创建、编辑、聊天、旧版单 Agent 页、Skill 管理和团队的列表、创建、详情、执行。index.css 与 Tailwind 提供主题和通用控件。NameAvatar 处理姓名首字、色盘和预览，TeamStatus 提供五种团队标签及未知值回退。成员的 idle/busy/done 和执行页面的运行状态各有自己的类型。 |
+| 页面与样式 | 路由覆盖 Agent 列表、创建、编辑、聊天、旧版单 Agent 页、Skill 管理和团队的列表、创建、详情、执行。index.css 与 Tailwind 提供主题和通用控件。NameAvatar 处理姓名首字、色盘和预览，TeamStatus 提供五种团队标签及未知值回退。团队页按分派的 task_id 订阅成员任务，在同一成员标签下展示各任务。 |
 | 任务与消息 | Task 和会话消息是已持久化的数据。页面展示的流式占位由 SSE 派生，落库事件替换占位。activeTaskStorage 对当前聊天的恢复记录按所有者操作。团队执行的恢复记录另有过期时间。 |
 | 服务端契约 | 八个业务路由器公开 43 个操作，健康检查另计。服务端枚举生成前端 SSE 名称，旧消息无 segments 时使用 content。DTO 的线上字段、历史公共 Python 导入及前端本地扩展分别由契约测试覆盖。 |
 | 数据访问与缓存 | Agent、Skill、Team、Session、Message、Task 和 Memory 仓储负责表访问。子任务会话隔离且绑定父引擎。Skill 切换数据库引用后才回收文件包。SSE 从会话目录恢复日志序号；图缓存、浏览器活跃任务、进程内订阅与 SQLite 历史具有不同寿命。 |
-| 配置 | LLMSettings 声明模型、供应商与思考预算。HTTP 和团队成员共享默认设置；模型工厂、ProviderRegistry 和 session_spawn 的重新读取时机仍在任务池。搜索工具独立读取 SEARCH_PROVIDER 与供应商选项。LLM_LOG_DIR 由应用工厂消费。 |
+| 配置 | LLMSettings 声明模型、供应商与思考预算。HTTP 和团队成员使用进程缓存的默认模型。每次模型构造用一份新设置配置供应商、凭据、输出上限、超时和重试。子任务优先继承父模型，缺少父模型时才读取默认值。搜索工具独立读取 SEARCH_PROVIDER 与供应商选项。LLM_LOG_DIR 由应用工厂消费。 |
 | 错误与重试 | 模型超时、上下文超限和普通异常由独立处理器分类。工具中间件负责执行结果，HTTP 路由把业务异常映射为 detail。浏览器可能收到字符串、嵌套错误或 FastAPI 校验列表。EventSource 的重连、JSONL 的写入重试和模型调用具有不同的重试条件。 |
-| 可观测性 | 应用工厂将 llm.call、tool.call 与节点日志写入各自文件，并按标签去重处理器。会话事件文件供回放，节点和模型日志供排查。调用日志含业务输入输出，保留期和可见范围由部署决定。 |
-| 身份与权限 | 当前客户端使用 /api 的 Axios 实例，后端允许本地前端来源。工具确认注册表按任务与调用 ID，allow-all 存储按会话与分类。工具可见性、命令授权、HTTP 用户或租户身份属于不同契约。 |
-| 命名与共用设施 | domain.tools、domain.events、domain.task 为对应的运行时类型来源。旧公开导入保留等价对象或有实际差异的构造器。会话 ToolCall、Agent.memory_md 与可检索 Memory、两种 AgentState reducer 各有独立消费者。 |
+| 可观测性 | 应用工厂将 llm.call、tool.call 与节点日志写入各自文件。重建应用会复用已有处理器，并在锁内切换其文件流。会话事件文件供回放，节点和模型日志供排查。调用日志含业务输入输出，保留期和可见范围由部署决定。 |
+| 身份与权限 | 当前客户端使用 /api 的 Axios 实例，后端允许本地前端来源。审批注册表按事件流任务、发卡任务和调用 ID 定位。服务端检查实际等待的图中断。allow-all 存储按会话与分类。工具可见性、命令授权、HTTP 用户或租户身份属于不同契约。 |
+| 命名与共用设施 | domain.tools、domain.events、domain.task 为对应的运行时类型来源。旧公开导入保留等价对象或有实际差异的构造器。历史消息中的 ToolCall 描述已经发生的调用。Agent.memory_md 与可检索的 Memory 记录分别有自己的消费者。两个公开 AgentState 共享普通字段，消息和工具结果通道保留各自的 reducer。 |
 | 安装与验证 | setup.sh 用 npm ci 消费锁文件。GitHub Actions 运行安装、后端 pytest、Ruff 未定义名称、前端 node 测试和 tsc/Vite。机器门禁和真实路由用例分别验证依赖方向和外部行为。 |
 
-当前源码的后端图有 267 个模块和包、589 条显式运行时引用。前端图有 71 个文件、256 条引用。两侧依赖图都通过无环检查。运行器在图返回后保存该任务的终态检查点。SSE 重连可用独立数据库会话保存已记录的结果，或推进本地压缩与快照步骤。缺少执行上下文时，模型和工具节点在原边界等待。浏览器的七个服务及聊天确认卡共用服务端错误文案解析。
+当前源码的后端图有 267 个模块和包、593 条显式运行时引用。前端图有 75 个文件、276 条引用。两侧依赖图都通过无环检查。运行器在图返回后保存该任务的终态检查点。SSE 重连可用独立数据库会话保存已记录的结果，或推进本地压缩与快照步骤。缺少执行上下文时，模型和工具节点在原边界等待。浏览器的七个服务及聊天确认卡共用服务端错误文案解析。
 
 完整批次和待确认事项见[治理任务池](backlog.md)。
