@@ -5,6 +5,7 @@
 
 import shutil
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -87,7 +88,10 @@ class SkillStorageService:
             # 5. 解压到唯一目录
             dir_name = str(uuid4())
             target_dir = self.storage_root / dir_name
-            target_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                target_dir.mkdir()
+            except FileExistsError as exc:
+                raise SkillStorageError("Skill 存储目录已存在") from exc
 
             try:
                 zf.extractall(target_dir)
@@ -98,28 +102,21 @@ class SkillStorageService:
 
         return dir_name, skill_md_content
 
-    def replace_zip(self, old_dir_name: str, zip_bytes: bytes) -> tuple[str, str]:
-        """替换已有 Skill 的 ZIP 文件。
-
-        先保存新的，成功后删除旧的。
-        """
-        new_dir_name, skill_md_content = self.save_zip(zip_bytes)
-        # 删除旧目录
-        self.remove(old_dir_name)
-        return new_dir_name, skill_md_content
-
-    def remove(self, dir_name: str) -> None:
-        """删除 Skill 存储目录"""
-        if not dir_name:
+    def remove(self, dir_name: str, *, published_paths: Iterable[str] = ()) -> None:
+        """回收根目录的直接子目录，并保留仍被其他记录引用的资源。"""
+        target = self.get_skill_path(dir_name)
+        if target.absolute().parent != self.storage_root.absolute() or target.name == "..":
             return
-        target_dir = self.storage_root / dir_name
-        if target_dir.exists() and target_dir.is_dir():
-            # 安全检查：确保在 storage_root 下
-            try:
-                target_dir.resolve().relative_to(self.storage_root.resolve())
-            except ValueError:
+        if target.is_symlink() or not target.is_dir():
+            return
+        resolved = target.resolve()
+        for entry in published_paths:
+            reference = self.get_skill_path(entry).resolve()
+            if reference.is_relative_to(resolved):
                 return
-            shutil.rmtree(target_dir, ignore_errors=True)
+            if reference.exists() and reference.samefile(target):
+                return
+        shutil.rmtree(target, ignore_errors=True)
 
     def get_skill_path(self, dir_name: str) -> Path:
         """获取 Skill 存储目录的完整路径"""

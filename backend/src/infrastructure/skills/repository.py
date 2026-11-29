@@ -1,14 +1,19 @@
 """基础设施层 - SQLite Skill 仓储实现"""
 
 import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
 
-from sqlalchemy import select, func
+from sqlalchemy import case, delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.domain.skills import SkillDef, SkillStep, ISkillRepository
+from src.domain.skills import ISkillRepository, SkillDef, SkillStep
+from src.domain.skills.repository import SkillNameTakenError
 from src.infrastructure.database.models.agent_model import SkillModel
 
 
@@ -18,15 +23,30 @@ class SQLiteSkillRepository(ISkillRepository):
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    @asynccontextmanager
+    async def _write(self, name: str | None = None) -> AsyncIterator[None]:
+        try:
+            yield
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            constraint = getattr(exc.orig, "sqlite_errorcode", None)
+            if name is not None and constraint == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise SkillNameTakenError(name) from exc
+            raise
+        except BaseException:
+            await self.session.rollback()
+            raise
+
     async def add(self, skill: SkillDef) -> SkillDef:
         """新增 Skill"""
         if not skill.id:
             skill.id = str(uuid4())
         model = self._to_model(skill)
-        self.session.add(model)
-        await self.session.commit()
-        await self.session.refresh(model)
-        return self._to_entity(model)
+        async with self._write(skill.name):
+            self.session.add(model)
+            await self.session.flush()
+            return self._to_entity(model)
 
     async def get_by_id(self, skill_id: str) -> Optional[SkillDef]:
         """根据 ID 获取 Skill"""
@@ -128,17 +148,57 @@ class SQLiteSkillRepository(ISkillRepository):
         await self.session.refresh(model)
         return self._to_entity(model)
 
-    async def remove(self, skill_id: str) -> bool:
-        """删除 Skill"""
-        result = await self.session.execute(
-            select(SkillModel).where(SkillModel.id == skill_id)
+    @asynccontextmanager
+    async def replacing_package(
+        self, skill_id: str, *, name: str, description: str, content: str, file_path: str
+    ) -> AsyncIterator[tuple[SkillDef, str] | None]:
+        # SQLite serializes writers. The first UPDATE returns the path held by
+        # this transaction, even if another upload finished since the HTTP request began.
+        statement = (
+            update(SkillModel)
+            .where(SkillModel.id == skill_id)
+            .values(name=name, description=description, content=content, updated_at=datetime.now())
+            .returning(SkillModel)
+            .execution_options(populate_existing=True)
         )
-        model = result.scalar_one_or_none()
-        if not model:
-            return False
-        await self.session.delete(model)
-        await self.session.commit()
-        return True
+        async with self._write(name):
+            model = (await self.session.scalars(statement)).one_or_none()
+            if model is None:
+                yield None
+            else:
+                retired_dir = model.file_path or ""
+                model.file_path = file_path
+                yield self._to_entity(model), retired_dir
+
+    async def toggle_enabled(self, skill_id: str) -> SkillDef | None:
+        statement = (
+            update(SkillModel)
+            .where(SkillModel.id == skill_id)
+            .values(enabled=case((SkillModel.enabled == 0, 1), else_=0), updated_at=datetime.now())
+            .returning(SkillModel)
+            .execution_options(populate_existing=True)
+        )
+        async with self._write():
+            model = (await self.session.scalars(statement)).one_or_none()
+            return self._to_entity(model) if model is not None else None
+
+    @asynccontextmanager
+    async def removing_package(self, skill_id: str) -> AsyncIterator[str | None]:
+        statement = (
+            delete(SkillModel)
+            .where(SkillModel.id == skill_id)
+            .returning(func.coalesce(SkillModel.file_path, ""))
+        )
+        async with self._write():
+            yield (await self.session.scalars(statement)).one_or_none()
+
+    async def package_paths(self) -> list[str]:
+        statement = select(SkillModel.file_path).distinct().where(SkillModel.file_path != "")
+        return list(await self.session.scalars(statement))
+
+    async def remove(self, skill_id: str) -> bool:
+        async with self.removing_package(skill_id) as previous:
+            return previous is not None
 
     def _to_entity(self, model: SkillModel) -> SkillDef:
         """数据库模型 → 领域实体"""

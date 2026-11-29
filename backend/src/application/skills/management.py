@@ -61,12 +61,11 @@ class SkillManagementUseCase:
         Raises:
             SkillNotFoundError: Skill 不存在
         """
-        skill = await self._repo.get_by_id(skill_id)
+        skill = await self._repo.toggle_enabled(skill_id)
         if skill is None:
             raise SkillNotFoundError(skill_id)
 
-        skill.toggle_enabled()
-        return await self._repo.update(skill)
+        return skill
 
 
 # ── 业务异常 ──────────────────────────────────────────────

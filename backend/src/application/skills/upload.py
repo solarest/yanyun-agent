@@ -1,13 +1,17 @@
 """应用层 - Skill ZIP 上传用例"""
 
-from datetime import datetime
+import logging
+from asyncio import CancelledError
 from uuid import uuid4
 
-from src.domain.skills import SkillDef, ISkillRepository, parse_skill_md
 from src.application.skills.storage import (
-    SkillStorageService,
     SkillStorageError,
+    SkillStorageService,
 )
+from src.domain.skills import ISkillRepository, SkillDef, parse_skill_md
+from src.domain.skills.repository import SkillNameTakenError
+
+logger = logging.getLogger(__name__)
 
 
 class SkillUploadError(Exception):
@@ -29,50 +33,8 @@ class SkillUploadService:
         self.storage_service = storage_service
 
     async def upload(self, zip_bytes: bytes) -> SkillDef:
-        """上传 ZIP 创建新 Skill。
-
-        Returns:
-            SkillDef: 创建成功的 Skill 实体
-
-        Raises:
-            SkillUploadError: 业务错误（ZIP 无效、名称冲突等）
-        """
-        # 1. 验证并解压 ZIP
-        try:
-            dir_name, skill_md_content = self.storage_service.save_zip(
-                zip_bytes)
-        except SkillStorageError as e:
-            raise SkillUploadError(str(e))
-
-        # 2. 解析 SKILL.md
-        name, description = parse_skill_md(skill_md_content)
-        if not name:
-            # 清理已解压的文件
-            self.storage_service.remove(dir_name)
-            raise SkillUploadError("SKILL.md 中未找到有效的标题（# 标题），请检查文件格式")
-
-        # 3. 名称唯一性校验
-        existing = await self.skill_repo.get_by_name(name)
-        if existing is not None:
-            self.storage_service.remove(dir_name)
-            raise SkillUploadError(f"Skill 名称 '{name}' 已存在")
-
-        # 4. 构建实体并持久化
-        skill = SkillDef(
-            id=str(uuid4()),
-            name=name,
-            description=description,
-            content=skill_md_content,
-            file_path=dir_name,
-            trigger_keywords=[],
-            steps=[],
-            category="general",
-            enabled=True,
-            created_at=datetime.now(),
-        )
-
-        skill = await self.skill_repo.add(skill)
-        return skill
+        """上传 ZIP 创建新 Skill。"""
+        return await self._publish(zip_bytes, previous=None)
 
     async def reupload(self, skill_id: str, zip_bytes: bytes) -> SkillDef:
         """重新上传 ZIP 更新已有 Skill。
@@ -83,55 +45,62 @@ class SkillUploadService:
         Raises:
             SkillUploadError: 业务错误
         """
-        # 1. 获取已有 Skill
-        skill = await self.skill_repo.get_by_id(skill_id)
-        if skill is None:
+        previous = await self.skill_repo.get_by_id(skill_id)
+        if previous is None:
             raise SkillUploadError(f"Skill '{skill_id}' 不存在")
+        return await self._publish(zip_bytes, previous)
 
-        # 2. 验证并替换文件
-        old_dir = skill.file_path
+    async def _publish(self, zip_bytes: bytes, previous: SkillDef | None) -> SkillDef:
         try:
-            new_dir_name, skill_md_content = self.storage_service.replace_zip(
-                old_dir, zip_bytes)
-        except SkillStorageError as e:
-            raise SkillUploadError(str(e))
+            new_dir, content = self.storage_service.save_zip(zip_bytes)
+        except SkillStorageError as exc:
+            raise SkillUploadError(str(exc)) from exc
 
-        # 3. 解析 SKILL.md
-        name, description = parse_skill_md(skill_md_content)
+        name, description = parse_skill_md(content)
         if not name:
-            self.storage_service.remove(new_dir_name)
+            self.storage_service.remove(new_dir)
             raise SkillUploadError("SKILL.md 中未找到有效的标题（# 标题），请检查文件格式")
 
-        # 4. 名称唯一性校验（如果名称变了）
-        if name != skill.name:
-            existing = await self.skill_repo.get_by_name(name)
-            if existing is not None:
-                self.storage_service.remove(new_dir_name)
-                raise SkillUploadError(f"Skill 名称 '{name}' 已存在")
+        retired_dir = previous.file_path if previous else ""
+        try:
+            if previous is None:
+                return await self.skill_repo.add(SkillDef(
+                    id=str(uuid4()), name=name, description=description, content=content,
+                    file_path=new_dir,
+                ))
+            async with self.skill_repo.replacing_package(
+                previous.id, name=name, description=description, content=content, file_path=new_dir
+            ) as result:
+                if result is None:
+                    raise SkillUploadError(f"Skill '{previous.id}' 不存在")
+                skill, retired_dir = result
+            await self._retire(retired_dir)
+            return skill
+        except (Exception, CancelledError) as exc:
+            # Cancellation can arrive on either side of the database commit.
+            await self._retire(new_dir, retired_dir)
+            if isinstance(exc, SkillNameTakenError):
+                raise SkillUploadError(f"Skill 名称 '{name}' 已存在") from exc
+            raise
 
-        # 5. 更新实体
-        skill.name = name
-        skill.description = description
-        skill.content = skill_md_content
-        skill.file_path = new_dir_name
-        skill.updated_at = datetime.now()
-
-        skill = await self.skill_repo.update(skill)
-        return skill
+    async def _retire(self, *directories: str) -> None:
+        if not any(directories):
+            return
+        try:
+            published = await self.skill_repo.package_paths()
+            for directory in directories:
+                if directory:
+                    self.storage_service.remove(directory, published_paths=published)
+        except Exception:
+            # A failed reference check leaves the files available for recovery.
+            logger.exception("Unable to retire Skill package directories")
 
     async def delete_with_files(self, skill_id: str) -> bool:
-        """删除 Skill 及其磁盘文件。
-
-        Returns:
-            bool: 是否成功删除
-        """
-        skill = await self.skill_repo.get_by_id(skill_id)
-        if skill is None:
-            return False
-
-        # 删除磁盘文件
-        if skill.file_path:
-            self.storage_service.remove(skill.file_path)
-
-        # 删除数据库记录
-        return await self.skill_repo.remove(skill_id)
+        """删除记录，提交后清理该次删除释放的目录。"""
+        retired_dir = None
+        try:
+            async with self.skill_repo.removing_package(skill_id) as retired_dir:
+                return retired_dir is not None
+        finally:
+            if retired_dir:
+                await self._retire(retired_dir)
