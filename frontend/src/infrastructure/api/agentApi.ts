@@ -11,19 +11,7 @@ import type {
   UpdateAgentConfigRequest,
 } from '@domain/entities/agent';
 
-export interface ToolDef {
-  name: string;
-  description: string;
-  category: string;
-  parameters: Array<{
-    name: string;
-    type: string;
-    description: string;
-    required: boolean;
-    enum?: any[];
-  }>;
-  returns: string;
-}
+import type { ToolDef } from '@domain/entities/agentTools';
 
 export interface ToolListResponse {
   tools: ToolDef[];

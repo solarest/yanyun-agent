@@ -4,7 +4,8 @@
 import React, { useState, useMemo } from 'react';
 import { StepIndicator } from './StepIndicator';
 import { IdentityModelStep } from './steps/IdentityModelStep';
-import { ToolsStep } from './steps/ToolsStep';
+import { ToolSelector } from '../ToolSelector';
+import { formatEnabledTools } from '@domain/entities/agentTools';
 import { AVATAR_COLOR_OPTIONS } from './LivePreview';
 import {
   useAgentGenerator,
@@ -67,17 +68,12 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
   const handleSubmit = () => {
     if (!generated) return;
     
-    // 生成 tools_md 内容
-    const toolsMd = selectedTools.length > 0
-      ? `# 工具配置\n\n## 已启用工具\n\n${selectedTools.map((t) => `- ${t}`).join('\n')}`
-      : '';
-    
     onSubmit({
       name: name.trim(),
       description: description.trim(),
       vibes,
       ...generated,
-      tools_md: toolsMd,  // 覆盖 generated 中的 tools_md
+      tools_md: formatEnabledTools(selectedTools),
     });
   };
 
@@ -106,10 +102,18 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
         )}
 
         {currentStep === 1 && (
-          <ToolsStep
+          <ToolSelector
             selectedTools={selectedTools}
             onToolsChange={setSelectedTools}
-          />
+            className="space-y-6"
+          >
+            <div>
+              <h3 className="text-lg font-medium">选择工具</h3>
+              <p className="mt-1 text-sm text-muted-foreground">
+                为 Agent 选择可用的工具，这些工具将在 Agent 执行任务时可供调用
+              </p>
+            </div>
+          </ToolSelector>
         )}
 
         {currentStep === 2 && generated && (

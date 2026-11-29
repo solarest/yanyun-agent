@@ -1,13 +1,12 @@
-/**
- * 表现层 - Tools 配置步骤
- */
-import React, { useEffect, useState } from 'react';
-import { agentApi } from '@infrastructure/api/agentApi';
-import type { ToolDef } from '@infrastructure/api/agentApi';
+import React, { useState } from 'react';
+import { useToolCatalog } from '@application/services/useToolCatalog';
+import type { ToolDef } from '@domain/entities/agentTools';
 
-interface ToolsStepProps {
+interface ToolSelectorProps {
   selectedTools: string[];
   onToolsChange: (tools: string[]) => void;
+  className: string;
+  children: React.ReactNode;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -19,31 +18,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   general: '通用工具',
 };
 
-export const ToolsStep: React.FC<ToolsStepProps> = ({
+export const ToolSelector: React.FC<ToolSelectorProps> = ({
   selectedTools,
   onToolsChange,
+  className,
+  children,
 }) => {
-  const [tools, setTools] = useState<ToolDef[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [filterCategory, setFilterCategory] = useState<string>('all');
-
-  useEffect(() => {
-    const fetchTools = async () => {
-      try {
-        setIsLoading(true);
-        const response = await agentApi.listTools();
-        setTools(response.tools);
-        setError(null);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '获取工具列表失败');
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    fetchTools();
-  }, []);
+  const { tools, isLoading, error } = useToolCatalog();
+  const [filterCategory, setFilterCategory] = useState('all');
 
   const handleToggleTool = (toolName: string) => {
     if (selectedTools.includes(toolName)) {
@@ -90,13 +72,8 @@ export const ToolsStep: React.FC<ToolsStepProps> = ({
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h3 className="text-lg font-medium">选择工具</h3>
-        <p className="mt-1 text-sm text-muted-foreground">
-          为 Agent 选择可用的工具，这些工具将在 Agent 执行任务时可供调用
-        </p>
-      </div>
+    <div className={className}>
+      {children}
 
       {/* 分类筛选 */}
       <div className="flex items-center gap-2 border-b pb-3">
