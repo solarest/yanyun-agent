@@ -37,6 +37,7 @@ const DEFAULT_REPLAY_INTERVAL_MS = 50;
  */
 export class AgentEventStream {
   private es: EventSource | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
   // 统一存储为宽松类型；在 on/emit 处做类型收窄
@@ -67,7 +68,7 @@ export class AgentEventStream {
    * 连接到 SSE 事件流
    */
   connect(): void {
-    this.es?.close();
+    this.closeConnection();
     const url = `${this.baseUrl}/api/tasks/${this.taskId}/stream`;
     this.es = new EventSource(url);
 
@@ -95,8 +96,7 @@ export class AgentEventStream {
    * 断开连接并清理资源
    */
   disconnect(): void {
-    this.es?.close();
-    this.es = null;
+    this.closeConnection();
     this.handlers.clear();
     this.processedEventIds.clear();
     this.reconnectAttempts = 0;
@@ -104,7 +104,17 @@ export class AgentEventStream {
     this.eventQueue = [];
   }
 
+  private closeConnection(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.es?.close();
+    this.es = null;
+  }
+
   private handleEvent = (e: MessageEvent): void => {
+    if (e.currentTarget !== this.es) return;
     let evt: SSEEvent;
     try {
       evt = JSON.parse(e.data) as SSEEvent;
@@ -174,20 +184,18 @@ export class AgentEventStream {
     this.isDraining = false;
   }
 
-  private handleError = (): void => {
+  private handleError = (e: Event): void => {
     // EventSource 自带重连机制；仅在连接彻底关闭时介入
-    if (this.es?.readyState === EventSource.CLOSED) {
-      this.reconnectAttempts++;
-      if (this.reconnectAttempts < this.maxReconnectAttempts) {
-        const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
-        console.warn(`[EventStream] Reconnecting in ${delay}ms...`);
-        this.es.close();
-        this.es = null;
-        setTimeout(() => this.connect(), delay);
-      } else {
-        console.error('[EventStream] Max reconnect attempts reached');
-        this.dispatch('task:failed', { taskId: this.taskId, error: 'Connection lost' });
-      }
+    if (e.currentTarget !== this.es || this.es?.readyState !== EventSource.CLOSED) return;
+    this.closeConnection();
+    this.reconnectAttempts++;
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      console.error('[EventStream] Max reconnect attempts reached');
+      this.dispatch('task:failed', { taskId: this.taskId, error: 'Connection lost' });
+      return;
     }
+    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
+    console.warn(`[EventStream] Reconnecting in ${delay}ms...`);
+    this.reconnectTimer = setTimeout(() => this.connect(), delay);
   };
 }
