@@ -54,3 +54,9 @@ flowchart LR
 | team_tools ↔ presentation.dependencies | 团队工具通过 HTTP 依赖装配器查询运行资源，而装配器注册团队工具。 | 团队工具与 HTTP 入口应在同一组合根获取依赖；验证实际注册及 leader/member 串联。 |
 
 LangGraph 管理循环、消息 reducer 与压缩；LangChain 适配器及 provider registry 对接模型。工具通过注册表、中间件、命令确认管线执行。SQLAlchemy 提供同步初始化和异步请求连接；文件存储保留长输出和可回放状态。Python 后端集成主要由 pytest 覆盖；严格 TS 配置是前端构建的一部分。未发现仓库内 CI 工作流的基线。已选治理方案与保留的差异见[决策记录](decisions.md)。
+
+## 相对于基线的变化
+
+消息对由 SQLite 仓储在同一事务内写入。事件名清单由后端枚举生成，前端的连接实例持有重连计时器。创建与编辑 Agent 共享工具选择组件。图的默认和自定义构建入口使用同一拓扑，文件快照归实际执行任务的 saver 管理，正常和暂停恢复两条路径共用终态服务。
+
+表中的数据库和图装配两组环已消除，AST 门禁覆盖这两个包。逐模块完整依赖图由 `backend/scripts/import_graph.py` 输出 Graphviz DOT，函数内导入也计入。待处理的装配环和更新后的批次状态见[治理任务池](backlog.md)。
