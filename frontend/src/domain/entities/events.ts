@@ -5,6 +5,7 @@
  * 注意：后端在 SSE 协议层将事件名中的冒号(:) 转换为连字符(-)，前端接收后会转回冒号格式。
  */
 
+import { SERVER_EVENT_NAMES } from './serverEventNames';
 import type { SessionMessage } from './session';
 import type { AgentPhase } from './task';
 
@@ -257,11 +258,16 @@ export interface TeamExecutionFailedPayload extends BaseEventPayload {
   error: string;
 }
 
-/**
- * 内部事件名（冒号分隔）到 payload 类型的映射。
- * 供 AgentEventStream 的强类型监听使用。
- */
-export interface AgentEventMap {
+/** 历史客户端预留的 stuck:detected 仍可订阅。 */
+const eventNames = [...SERVER_EVENT_NAMES, 'stuck:detected'] as const;
+export type AgentEventName = (typeof eventNames)[number];
+
+/** 每个订阅必须有 payload，每个 payload 都必须有可订阅的事件名。 */
+type CheckedPayloads<T extends
+  Record<AgentEventName, BaseEventPayload> & Record<Exclude<keyof T, AgentEventName>, never>
+> = T;
+
+export type AgentEventMap = CheckedPayloads<{
   'task:started': TaskStartedPayload;
   'task:completed': TaskCompletedPayload;
   'task:failed': TaskFailedPayload;
@@ -296,49 +302,7 @@ export interface AgentEventMap {
   'team:member:status': TeamMemberStatusPayload;
   'team:execution:completed': TeamExecutionCompletedPayload;
   'team:execution:failed': TeamExecutionFailedPayload;
-}
+}>;
 
-/** 所有合法的事件名 */
-export type AgentEventName = keyof AgentEventMap;
-
-/**
- * SSE 协议层事件名（连字符）列表 —— 与后端 emit 保持一致。
- * 注意：session-message-saved 在协议层仅用单连字符替换第一个冒号，
- * 因此这里列出实际由后端发出的 SSE event 字段。
- */
-export const SSE_EVENT_TYPES: readonly string[] = [
-  'task-started',
-  'task-completed',
-  'task-failed',
-  'task-cancelled',
-  'task-paused',
-  'task-resumed',
-  'phase-changed',
-  'thinking-chunk',
-  'llm-chunk',
-  'llm-complete',
-  'tool-call',
-  'tool-result',
-  'tool-confirmation_required',
-  'context-compacting',
-  'loop-detected',
-  'stuck-detected',
-  'step-created',
-  'step-started',
-  'step-completed',
-  'step-parallel_group_started',
-  'step-parallel_group_completed',
-  'step-all_completed',
-  'sub_agent-started',
-  'sub_agent-completed',
-  'sub_agent-failed',
-  'session-message-saved',
-  // Team events
-  'team-execution-started',
-  'team-task-assigned',
-  'team-task-reported',
-  'team-task-updated',
-  'team-member-status',
-  'team-execution-completed',
-  'team-execution-failed',
-] as const;
+/** SSE 的 event 字段将所有冒号替换为连字符，保留下划线。 */
+export const SSE_EVENT_TYPES: readonly string[] = eventNames.map((name) => name.replace(/:/g, '-'));
