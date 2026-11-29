@@ -38,70 +38,31 @@ export const AgentSessionPage: React.FC = () => {
     selectSession,
     deleteSession,
     appendMessage,
-    upsertMessage,
+    startSubAgentMessage,
     updateMessageById,
     updateLastAssistantMessage,
   } = useSessionService(agentId || '');
 
   // Chat 交互
-  const getMessages = React.useCallback(() => messages, [messages]);
-
   const {
     isSending,
     isStreaming,
     isReplaying,
     currentPhase,
     currentTask,
-    currentTaskId,
     error: chatError,
     sendMessage,
     cancelExecution,
-    replayStream,
+    replayLastTask,
   } = useChat({
     agentId: agentId || '',
     sessionId: currentSession?.id || null,
     onAppendMessage: appendMessage,
-    onUpsertMessage: upsertMessage,
+    onStartSubAgentMessage: startSubAgentMessage,
     onUpdateMessageById: updateMessageById,
     onUpdateLastAssistant: updateLastAssistantMessage,
     onSessionUpdated: fetchSessions, // 刷新会话列表以获取最新标题
-    getMessages,
   });
-
-  // 手动触发 SSE 重放
-  const handleReplay = useCallback(() => {
-    // 优先级: currentTaskId > 最后一条 assistant 消息的 task_id > localStorage
-    const assistantMessages = messages.filter(m => m.role === 'assistant');
-    const lastAssistantMsg = assistantMessages.pop();
-    let taskId = currentTaskId || lastAssistantMsg?.task_id;
-
-    // Fallback: 从 localStorage 读取
-    if (!taskId) {
-      try {
-        const raw = localStorage.getItem('activeTaskState');
-        if (raw) {
-          const state = JSON.parse(raw);
-          if (state.agentId === agentId) {
-            taskId = state.taskId;
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    console.log('[AgentSessionPage] Replay debug:', {
-      currentTaskId, lastAssistantTaskId: lastAssistantMsg?.task_id,
-      finalTaskId: taskId, messagesCount: messages.length,
-    });
-
-    if (taskId) {
-      console.log('[AgentSessionPage] Replaying task:', taskId);
-      replayStream(true, taskId);
-    } else {
-      console.warn('[AgentSessionPage] No task to replay');
-    }
-  }, [currentTaskId, messages, replayStream, agentId]);
 
   // 初始化：加载 Agent 信息和会话列表
   useEffect(() => {
@@ -161,25 +122,6 @@ export const AgentSessionPage: React.FC = () => {
     sendMessage(content, skillOpts);
   }, [currentSession, createSession, sendMessage, selectedSkillIds]);
 
-  // 自动恢复上次活跃的 session（页面刷新后从 localStorage 读取）
-  useEffect(() => {
-    if (!agentId || sessions.length === 0 || currentSession) return;
-    try {
-      const raw = localStorage.getItem('activeTaskState');
-      if (!raw) return;
-      const state = JSON.parse(raw);
-      if (state.agentId === agentId && state.sessionId) {
-        const targetSession = sessions.find(s => s.id === state.sessionId);
-        if (targetSession) {
-          console.log('[AgentSessionPage] Auto-restoring session:', state.sessionId);
-          handleSelectSession(state.sessionId);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }, [agentId, sessions, currentSession, handleSelectSession]);
-
   if (!agentId) return null;
 
   return (
@@ -203,7 +145,7 @@ export const AgentSessionPage: React.FC = () => {
           isStreaming={isStreaming}
           currentPhase={currentPhase}
           onCancel={cancelExecution}
-          onReplay={handleReplay}
+          onReplay={() => replayLastTask(messages)}
           isReplaying={isReplaying}
           canReplay={!isStreaming && messages.length > 0}
         />

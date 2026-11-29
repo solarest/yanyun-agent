@@ -1,8 +1,9 @@
 /**
  * 应用层 - Session 管理服务 Hook
  */
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { sessionApi } from '../../infrastructure/api/sessionApi';
+import { activeTaskStorage } from '@infrastructure/persistence/activeTaskStorage';
 import type {
   Session,
   SessionMessage,
@@ -73,6 +74,14 @@ export const useSessionService = (agentId: string) => {
     }
   }, [agentId]);
 
+  useEffect(() => {
+    if (!agentId || currentSession || !sessions.length) return;
+    const sessionId = activeTaskStorage.read(agentId)?.sessionId;
+    if (sessionId && sessions.some(session => session.id === sessionId)) {
+      selectSession(sessionId);
+    }
+  }, [agentId, sessions, currentSession, selectSession]);
+
   const updateSession = useCallback(async (sessionId: string, request: UpdateSessionRequest) => {
     if (!agentId) return;
     setIsLoading(true);
@@ -122,12 +131,14 @@ export const useSessionService = (agentId: string) => {
     setMessages(prev => [...prev, msg]);
   }, []);
 
-  const upsertMessage = useCallback((msg: SessionMessage) => {
+  const startSubAgentMessage = useCallback((msg: SessionMessage) => {
     setMessages(prev => {
       const index = prev.findIndex(item => item.id === msg.id);
       if (index === -1) {
         return [...prev, msg];
       }
+      // 回放的任务启动事件可以重建流式占位，已落库的消息保留原文。
+      if (prev[index].status !== 'streaming') return prev;
 
       const next = [...prev];
       next[index] = msg;
@@ -177,7 +188,7 @@ export const useSessionService = (agentId: string) => {
     deleteSession,
     setCurrentSession,
     appendMessage,
-    upsertMessage,
+    startSubAgentMessage,
     updateMessageById,
     updateLastAssistantMessage,
   };

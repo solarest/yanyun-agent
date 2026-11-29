@@ -6,6 +6,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { sessionApi } from '@infrastructure/api/sessionApi';
 import { taskApi } from '@infrastructure/api/taskApi';
+import { activeTaskStorage, type TaskIdentity } from '@infrastructure/persistence/activeTaskStorage';
 import { AgentEventStream } from '@infrastructure/api/eventStream';
 import type { SessionMessage, SendMessageRequest, MessageSegment } from '@domain/entities/session';
 import type { AgentPhase } from '@domain/entities/task';
@@ -32,7 +33,6 @@ export interface ChatState {
   isSending: boolean;
   isStreaming: boolean;
   isReplaying: boolean;
-  streamingContent: string;
   currentPhase: AgentPhase;
   currentTaskId: string | null;
   error: string | null;
@@ -44,21 +44,37 @@ interface UseChatOptions {
   sessionId: string | null;
   onMessageSaved?: (msg: SessionMessage) => void;
   onAppendMessage?: (msg: SessionMessage) => void;
-  onUpsertMessage?: (msg: SessionMessage) => void;
+  onStartSubAgentMessage?: (msg: SessionMessage) => void;
   onUpdateMessageById?: (
     messageId: string,
     updater: (msg: SessionMessage) => SessionMessage,
   ) => void;
   onUpdateLastAssistant?: (updater: (msg: SessionMessage) => SessionMessage) => void;
   onSessionUpdated?: () => void; // 新增：会话更新回调
-  getMessages?: () => SessionMessage[]; // Sub-agent 回放防护：检查消息列表中是否已有持久化记录
 }
+
+function createStreamingMessage(taskId: string, sessionId: string) {
+  return {
+    id: `streaming-${taskId}`,
+    session_id: sessionId,
+    task_id: taskId,
+    role: 'assistant',
+    content: '',
+    tool_calls: [],
+    tool_results: [],
+    status: 'streaming',
+    error: null,
+    cost: {},
+    created_at: new Date().toISOString(),
+  } satisfies SessionMessage;
+}
+
+const HEARTBEAT_INTERVAL_MS = 30_000;
 
 const INITIAL_STATE: ChatState = {
   isSending: false,
   isStreaming: false,
   isReplaying: false,
-  streamingContent: '',
   currentPhase: 'idle',
   currentTaskId: null,
   error: null,
@@ -210,30 +226,18 @@ export const useChat = ({
   sessionId,
   onMessageSaved,
   onAppendMessage,
-  onUpsertMessage,
+  onStartSubAgentMessage,
   onUpdateMessageById,
   onUpdateLastAssistant,
   onSessionUpdated,
-  getMessages,
 }: UseChatOptions) => {
   const [state, setState] = useState<ChatState>(INITIAL_STATE);
 
   const streamRef = useRef<AgentEventStream | null>(null);
-  const subStreamsRef = useRef<Map<string, AgentEventStream>>(new Map());
   const subAgentMessagesRef = useRef<Set<string>>(new Set());
   const mainMessageIdRef = useRef<string | null>(null);
 
-  // —— localStorage 持久化辅助函数 (跨标签页存活, 支持心跳续期) ——
-  const TASK_STATE_KEY = 'activeTaskState';
-  const HEARTBEAT_INTERVAL_MS = 30_000; // 30s 心跳
-
   const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // 用 ref 保持最新的 sessionId/agentId，避免 useCallback 依赖链导致无限重渲染
-  const latestSessionIdRef = useRef(sessionId);
-  const latestAgentIdRef = useRef(agentId);
-  latestSessionIdRef.current = sessionId;
-  latestAgentIdRef.current = agentId;
-
   const stopHeartbeat = useCallback(() => {
     if (heartbeatTimerRef.current !== null) {
       clearInterval(heartbeatTimerRef.current);
@@ -241,80 +245,27 @@ export const useChat = ({
     }
   }, []);
 
-  const startHeartbeat = useCallback(() => {
-    stopHeartbeat();
-    heartbeatTimerRef.current = setInterval(() => {
-      try {
-        const raw = localStorage.getItem(TASK_STATE_KEY);
-        if (!raw) return;
-        const state = JSON.parse(raw);
-        state.timestamp = Date.now();
-        localStorage.setItem(TASK_STATE_KEY, JSON.stringify(state));
-      } catch {
-        // 心跳失败静默忽略
-      }
-    }, HEARTBEAT_INTERVAL_MS);
-  }, [stopHeartbeat]);
-
-  const saveTaskState = useCallback((taskId: string, sid?: string) => {
-    try {
-      const state = JSON.stringify({
-        taskId,
-        sessionId: sid || latestSessionIdRef.current || '',
-        agentId: latestAgentIdRef.current,
-        timestamp: Date.now(),
-      });
-      localStorage.setItem(TASK_STATE_KEY, state);
-      startHeartbeat();
-    } catch (err) {
-      console.warn('[useChat] Failed to save task state to localStorage:', err);
-    }
-  }, [startHeartbeat]);
-
-  const clearTaskState = useCallback(() => {
-    try {
-      localStorage.removeItem(TASK_STATE_KEY);
-      stopHeartbeat();
-    } catch (err) {
-      console.warn('[useChat] Failed to clear task state from localStorage:', err);
-    }
-  }, [stopHeartbeat]);
-
-  // 切换会话时重置 UI 状态（不清理 localStorage：页面刷新恢复时仍需读取，由任务终态事件清理）
-  useEffect(() => {
-    setState((prev) => ({ ...prev, currentTask: null }));
-    disconnectAllStreams();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
-
   const updateMessage = useCallback((
     messageId: string | null,
     updater: (msg: SessionMessage) => SessionMessage,
   ) => {
     if (messageId && onUpdateMessageById) {
-      onUpdateMessageById(messageId, updater);
+      onUpdateMessageById(messageId, (msg) => {
+        // 重放子任务的历史事件时保留已完成的子消息。
+        if (msg.meta?.isSubAgent && msg.status !== 'streaming') return msg;
+        return updater(msg);
+      });
       return;
     }
     onUpdateLastAssistant?.(updater);
   }, [onUpdateLastAssistant, onUpdateMessageById]);
 
-  const disconnectSubStreams = useCallback(() => {
-    subStreamsRef.current.forEach((stream) => stream.disconnect());
-    subStreamsRef.current.clear();
-    subAgentMessagesRef.current.clear();
-  }, []);
-
   const disconnectStream = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.disconnect();
-      streamRef.current = null;
-    }
-  }, []);
-
-  const disconnectAllStreams = useCallback(() => {
-    disconnectStream();
-    disconnectSubStreams();
-  }, [disconnectStream, disconnectSubStreams]);
+    stopHeartbeat();
+    streamRef.current?.disconnect();
+    streamRef.current = null;
+    subAgentMessagesRef.current.clear();
+  }, [stopHeartbeat]);
 
   /**
    * 向消息的 segments 追加内容，同类型连续追加（不创建新片段）
@@ -342,7 +293,6 @@ export const useChat = ({
   const bindMessageStream = useCallback((
     stream: AgentEventStream,
     messageId: string,
-    onChunk?: (chunk: string) => void,
   ) => {
     // 处理思考内容流式输出
     stream.on('thinking:chunk', (data) => {
@@ -364,9 +314,6 @@ export const useChat = ({
       const chunk = data.text || '';
       if (!chunk) return;
       const targetMessageId = data.sub_task_id || messageId;
-      if (!data.sub_task_id) {
-        onChunk?.(chunk);
-      }
       updateMessage(targetMessageId, (msg) => {
         const { segments } = appendSegmentContent(msg, 'text', chunk);
         return { ...msg, content: msg.content + chunk, segments };
@@ -466,26 +413,13 @@ export const useChat = ({
     });
   }, [updateMessage, appendSegmentContent]);
 
-  const connectSubAgentStream = useCallback((
+  const startSubAgentMessage = useCallback((
+    sessionId: string,
     subTaskId: string,
     stepId?: number,
     description?: string,
   ) => {
-    if (!sessionId) return;
     if (subAgentMessagesRef.current.has(subTaskId)) return;
-
-    // 回放防护：检查消息列表中是否已存在持久化的 sub-agent 消息
-    // 当页面刷新重连 SSE 时，后端回放的 sub_agent:started 不应覆盖
-    // 已从 API 恢复的持久化数据
-    if (getMessages) {
-      const persisted = getMessages().find(
-        (m) => m.id === subTaskId && m.status !== 'streaming',
-      );
-      if (persisted) {
-        subAgentMessagesRef.current.add(subTaskId);
-        return;
-      }
-    }
 
     const message: SessionMessage = {
       id: subTaskId,
@@ -505,9 +439,9 @@ export const useChat = ({
         title: description,
       },
     };
-    onUpsertMessage?.(message);
+    onStartSubAgentMessage?.(message);
     subAgentMessagesRef.current.add(subTaskId);
-  }, [onUpsertMessage, sessionId, getMessages]);
+  }, [onStartSubAgentMessage]);
 
   const finalizeSubAgentMessage = useCallback((
     subTaskId: string,
@@ -521,162 +455,8 @@ export const useChat = ({
       status,
       error: error || null,
     }));
-    const subStream = subStreamsRef.current.get(subTaskId);
-    if (subStream) {
-      subStream.disconnect();
-      subStreamsRef.current.delete(subTaskId);
-    }
     subAgentMessagesRef.current.delete(subTaskId);
   }, [updateMessage]);
-
-  // —— 页面刷新后恢复活动任务流 / 手动重放 ——
-  //
-  // 恢复策略 (优先级从高到低):
-  //   1. API 查询: GET /api/agents/{agentId}/sessions/{sessionId}/active-tasks
-  //   2. localStorage 快路径: 读取 'activeTaskState' (含心跳续期)
-  //   3. forceReplay: 调用方显式传入 taskId
-  //
-  // localStorage 不再有硬超时 — 心跳每 30s 更新 timestamp，
-  // 仅当后端 active-tasks API 不可用时作为 fallback。
-  const restoreActiveStream = useCallback(async (forceReplay = false, taskId?: string) => {
-    console.log('[useChat] restoreActiveStream called:', {
-      forceReplay,
-      taskId,
-      agentId,
-      sessionId,
-    });
-
-    // —— 确定恢复目标 taskId ——
-    let targetTaskId: string | null = null;
-    let targetSessionId: string | null = null;
-
-    // 优先级 1: forceReplay 时使用显式传入的 taskId
-    if (forceReplay && taskId) {
-      targetTaskId = taskId;
-      targetSessionId = sessionId;
-    }
-
-    // 优先级 2: 查询后端 active-tasks API
-    let apiFailed = false;
-    if (!targetTaskId && agentId && sessionId) {
-      try {
-        const activeTasksResp = await sessionApi.getActiveTasks(agentId, sessionId);
-        const activeTasks = activeTasksResp.tasks || [];
-        if (activeTasks.length > 0) {
-          // 取最新的活跃任务
-          const latest = activeTasks[0];
-          targetTaskId = latest.task_id;
-          targetSessionId = sessionId;
-          console.log('[useChat] Found active task via API:', latest.task_id, latest.status);
-        }
-      } catch (err) {
-        apiFailed = true;
-        console.warn('[useChat] Failed to query active-tasks API, falling back to localStorage:', err);
-      }
-    }
-
-    // 优先级 3: localStorage fallback (仅当 API 不可用；校验 agentId + sessionId 防止跨会话恢复)
-    if (apiFailed && !targetTaskId) {
-      try {
-        const raw = localStorage.getItem('activeTaskState');
-        if (raw) {
-          const state = JSON.parse(raw);
-          // 校验 agentId + sessionId 匹配
-          if (state.agentId === agentId && state.sessionId === sessionId && state.taskId) {
-            targetTaskId = state.taskId;
-            targetSessionId = state.sessionId;
-            console.log('[useChat] Found active task via localStorage:', targetTaskId);
-          }
-        }
-      } catch {
-        // localStorage 解析失败, 忽略
-      }
-    }
-
-    if (!targetTaskId || !targetSessionId) {
-      console.log('[useChat] No active task to restore');
-      return;
-    }
-
-    // 如果已有连接且不是强制重放，不重复恢复
-    if (streamRef.current && !forceReplay) {
-      console.log('[useChat] Stream already connected, skipping restore');
-      return;
-    }
-
-    console.log('[useChat] Restoring/replaying stream for task:', targetTaskId);
-
-    // 断开之前的连接
-    if (streamRef.current) {
-      streamRef.current.disconnect();
-      streamRef.current = null;
-    }
-
-    // 设置状态为流式中
-    setState((prev) => ({
-      ...prev,
-      isStreaming: true,
-      isReplaying: true,
-      currentTaskId: targetTaskId,
-      currentPhase: 'thinking',
-    }));
-
-    // 创建占位消息
-    const placeholderMsg: SessionMessage = {
-      id: `streaming-${targetTaskId}`,
-      session_id: targetSessionId,
-      task_id: targetTaskId,
-      role: 'assistant',
-      content: '',
-      tool_calls: [],
-      tool_results: [],
-      thinking_content: '',
-      has_thinking: false,
-      status: 'streaming',
-      error: null,
-      cost: {},
-      created_at: new Date().toISOString(),
-    };
-
-    if (forceReplay) {
-      // 手动重放：将最后一条 assistant 消息替换为占位消息
-      onUpdateLastAssistant?.((msg) => ({
-        ...placeholderMsg,
-        session_id: msg.session_id,
-      }));
-    } else {
-      // 页面恢复：追加新消息
-      onAppendMessage?.(placeholderMsg);
-    }
-
-    // 保存到 localStorage (用于跨标签页恢复), 启动心跳
-    saveTaskState(targetTaskId);
-
-    // 连接 SSE(后端会自动回放所有事件)
-    const stream = new AgentEventStream(window.location.origin, targetTaskId);
-    if (forceReplay) {
-      stream.enableReplayMode();
-    }
-    streamRef.current = stream;
-    mainMessageIdRef.current = placeholderMsg.id;
-
-    // 绑定所有事件监听器
-    bindStreamEvents(stream, placeholderMsg.id, forceReplay);
-
-    stream.connect();
-  }, [
-    agentId,
-    sessionId,
-    onAppendMessage,
-    onMessageSaved,
-    onUpdateLastAssistant,
-    bindMessageStream,
-    connectSubAgentStream,
-    disconnectAllStreams,
-    finalizeSubAgentMessage,
-    updateMessage,
-    saveTaskState,
-  ]);
 
   /**
    * 绑定 SSE 事件监听器到 stream（共享于 restoreActiveStream 与 sendMessage）
@@ -684,14 +464,10 @@ export const useChat = ({
   const bindStreamEvents = useCallback((
     stream: AgentEventStream,
     placeholderMsgId: string,
+    task: TaskIdentity,
     isReplay: boolean,
   ) => {
-    bindMessageStream(stream, placeholderMsgId, (chunk) => {
-      setState((prev) => ({
-        ...prev,
-        streamingContent: prev.streamingContent + chunk,
-      }));
-    });
+    bindMessageStream(stream, placeholderMsgId);
 
     // —— 阶段变化 ——
     stream.on('phase:changed', (data) => {
@@ -857,7 +633,8 @@ export const useChat = ({
 
     stream.on('sub_agent:started', (data) => {
       if (!data.sub_task_id) return;
-      connectSubAgentStream(
+      startSubAgentMessage(
+        task.sessionId,
         data.sub_task_id,
         data.step_id,
         data.description,
@@ -884,6 +661,12 @@ export const useChat = ({
       );
     });
 
+    const finishTask = () => {
+      mainMessageIdRef.current = null;
+      disconnectStream();
+      if (!isReplay) activeTaskStorage.clear(task);
+    };
+
     // —— 任务完成 ——
     stream.on('task:completed', (data) => {
       if (data.sub_task_id) {
@@ -896,13 +679,8 @@ export const useChat = ({
         isReplaying: false,
         currentPhase: 'complete',
         currentTaskId: null,
-        streamingContent: '',
       }));
-      mainMessageIdRef.current = null;
-      disconnectAllStreams();
-      if (!isReplay) {
-        clearTaskState();
-      }
+      finishTask();
     });
 
     // —— 任务取消 ——
@@ -924,11 +702,7 @@ export const useChat = ({
         status: 'error',
         error: errorMsg,
       }));
-      mainMessageIdRef.current = null;
-      disconnectAllStreams();
-      if (!isReplay) {
-        clearTaskState();
-      }
+      finishTask();
     });
 
     // —— 任务失败 ——
@@ -951,21 +725,84 @@ export const useChat = ({
         status: 'error',
         error: errorMsg,
       }));
-      mainMessageIdRef.current = null;
-      disconnectAllStreams();
-      if (!isReplay) {
-        clearTaskState();
-      }
+      finishTask();
     });
   }, [
     bindMessageStream,
-    connectSubAgentStream,
-    disconnectAllStreams,
+    startSubAgentMessage,
+    disconnectStream,
     finalizeSubAgentMessage,
     updateMessage,
     onMessageSaved,
-    clearTaskState,
   ]);
+
+  const connectTaskStream = useCallback((message: ReturnType<typeof createStreamingMessage>, replay = false) => {
+    const task = { agentId, sessionId: message.session_id, taskId: message.task_id };
+    stopHeartbeat();
+    if (activeTaskStorage.save(task)) {
+      heartbeatTimerRef.current = setInterval(() => activeTaskStorage.touch(task), HEARTBEAT_INTERVAL_MS);
+    }
+    const stream = new AgentEventStream(window.location.origin, message.task_id);
+    if (replay) stream.enableReplayMode();
+    streamRef.current = stream;
+    mainMessageIdRef.current = message.id;
+    bindStreamEvents(stream, message.id, task, replay);
+    stream.connect();
+  }, [agentId, stopHeartbeat, bindStreamEvents]);
+
+  const restoreActiveStream = useCallback(async (replayTaskId?: string, signal?: AbortSignal) => {
+    if (!agentId || !sessionId) return;
+    const forceReplay = Boolean(replayTaskId);
+    let targetTaskId = replayTaskId;
+    if (!targetTaskId) {
+      try {
+        const { tasks } = await sessionApi.getActiveTasks(agentId, sessionId);
+        targetTaskId = tasks?.[0]?.task_id;
+      } catch (err) {
+        if (signal?.aborted) return;
+        console.warn('[useChat] Failed to query active-tasks API, falling back to localStorage:', err);
+        targetTaskId = activeTaskStorage.read(agentId, sessionId)?.taskId;
+      }
+    }
+
+    if (signal?.aborted || !targetTaskId || (streamRef.current && !forceReplay)) return;
+    streamRef.current?.disconnect();
+
+    // 设置状态为流式中
+    setState((prev) => ({
+      ...prev,
+      isStreaming: true,
+      isReplaying: true,
+      currentTaskId: targetTaskId,
+      currentPhase: 'thinking',
+    }));
+
+    // 创建占位消息
+    const placeholderMsg = {
+      ...createStreamingMessage(targetTaskId, sessionId),
+      thinking_content: '',
+      has_thinking: false,
+    };
+
+    if (forceReplay) {
+      // 手动重放：将最后一条 assistant 消息替换为占位消息
+      onUpdateLastAssistant?.((msg) => ({
+        ...placeholderMsg,
+        session_id: msg.session_id,
+      }));
+    } else {
+      // 页面恢复：追加新消息
+      onAppendMessage?.(placeholderMsg);
+    }
+
+    connectTaskStream(placeholderMsg, forceReplay);
+  }, [agentId, sessionId, onUpdateLastAssistant, onAppendMessage, connectTaskStream]);
+
+  const replayLastTask = useCallback((messages: SessionMessage[]) => {
+    const lastAssistant = messages.filter(message => message.role === 'assistant').pop();
+    const taskId = state.currentTaskId || lastAssistant?.task_id || activeTaskStorage.read(agentId)?.taskId;
+    if (taskId) return restoreActiveStream(taskId);
+  }, [state.currentTaskId, agentId, restoreActiveStream]);
 
   /**
    * 发送消息
@@ -979,7 +816,6 @@ export const useChat = ({
         ...prev,
         isSending: true,
         error: null,
-        streamingContent: '',
         currentPhase: 'idle',
         currentTask: null,
       }));
@@ -1002,20 +838,7 @@ export const useChat = ({
           onSessionUpdated?.();
         }, 2000);
 
-        // 3. 创建流式占位 assistant 消息
-        const placeholderMsg: SessionMessage = {
-          id: `streaming-${task_id}`,
-          session_id: sid,
-          task_id,
-          role: 'assistant',
-          content: '',
-          tool_calls: [],
-          tool_results: [],
-          status: 'streaming',
-          error: null,
-          cost: {},
-          created_at: new Date().toISOString(),
-        };
+        const placeholderMsg = createStreamingMessage(task_id, sid);
         onAppendMessage?.(placeholderMsg);
 
         setState((prev) => ({
@@ -1025,19 +848,8 @@ export const useChat = ({
           currentTaskId: task_id,
         }));
 
-        // 保存任务状态到 localStorage (用于页面刷新后恢复, 含心跳续期)
-        saveTaskState(task_id, sid);
-
-        // 4. 连接 SSE 订阅任务事件
-        disconnectAllStreams();
-        const stream = new AgentEventStream(window.location.origin, task_id);
-        streamRef.current = stream;
-        mainMessageIdRef.current = placeholderMsg.id;
-
-        // 绑定所有事件监听器 (共享于 restoreActiveStream)
-        bindStreamEvents(stream, placeholderMsg.id, false);
-
-        stream.connect();
+        disconnectStream();
+        connectTaskStream(placeholderMsg);
       } catch (err: unknown) {
         const errorMessage =
           (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
@@ -1054,11 +866,9 @@ export const useChat = ({
       agentId,
       sessionId,
       onAppendMessage,
-      onMessageSaved,
       onSessionUpdated,
-      bindStreamEvents,
-      disconnectAllStreams,
-      saveTaskState,
+      connectTaskStream,
+      disconnectStream,
     ],
   );
 
@@ -1075,32 +885,24 @@ export const useChat = ({
   }, [state.currentTaskId]);
 
   // 组件卸载时断开连接 + 停止心跳
-  useEffect(() => {
-    return () => {
-      disconnectAllStreams();
-      stopHeartbeat();
-    };
-  }, [disconnectAllStreams]);
+  useEffect(() => () => disconnectStream(), [disconnectStream]);
 
   useEffect(() => {
     setState(INITIAL_STATE);
     mainMessageIdRef.current = null;
-    disconnectAllStreams();
-  }, [sessionId, disconnectAllStreams]);
-
-  // 页面加载时恢复活动任务流 (仅 sessionId/agentId 变化时触发)
-  const restoreActiveStreamRef = useRef(restoreActiveStream);
-  restoreActiveStreamRef.current = restoreActiveStream;
+    disconnectStream();
+  }, [sessionId, disconnectStream]);
 
   useEffect(() => {
-    restoreActiveStreamRef.current();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+    const controller = new AbortController();
+    restoreActiveStream(undefined, controller.signal);
+    return () => controller.abort();
+  }, [restoreActiveStream]);
 
   return {
     ...state,
     sendMessage,
     cancelExecution,
-    replayStream: restoreActiveStream,
+    replayLastTask,
   };
 };
