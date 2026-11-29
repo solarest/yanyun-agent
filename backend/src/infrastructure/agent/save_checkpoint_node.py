@@ -9,8 +9,7 @@ from pathlib import Path
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.types import RunnableConfig
 
-from src.infrastructure.agent.file_backed_saver import write_snapshot
-from src.infrastructure.agent.workflow_builder import _default_checkpointer
+from src.infrastructure.agent.file_backed_saver import get_default_checkpointer, write_snapshot
 
 
 def save_checkpoint_node(state: dict, config: RunnableConfig | None = None) -> dict:
@@ -43,6 +42,6 @@ def save_checkpoint_node(state: dict, config: RunnableConfig | None = None) -> d
     # Direct calls outside a graph retain the default in-process saver.
     saver = configurable.get(CONFIG_KEY_CHECKPOINTER)
     if saver is None:
-        saver = _default_checkpointer()
+        saver = get_default_checkpointer()
     write_snapshot(saver, Path(file_path), thread_id)
     return {}

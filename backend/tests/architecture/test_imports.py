@@ -1,4 +1,4 @@
-"""Executable boundaries for the domain and database model registry."""
+"""Executable import boundaries for the domain, persistence, and workflow."""
 from graphlib import TopologicalSorter
 
 import pytest
@@ -21,8 +21,9 @@ def test_domain_stays_independent_of_the_outer_layers(graph):
     assert not violations, sorted(violations)
 
 
-def test_database_metadata_registration_is_acyclic(graph):
-    modules = {module for module in graph if module.startswith("src.infrastructure.database")}
+@pytest.mark.parametrize("package", ["src.infrastructure.database", "src.infrastructure.agent"])
+def test_runtime_package_imports_are_acyclic(graph, package):
+    modules = {module for module in graph if module == package or module.startswith(package + ".")}
     # prepare() raises CycleError with the import chain, including local imports.
     TopologicalSorter({module: graph[module] & modules for module in modules}).prepare()
 

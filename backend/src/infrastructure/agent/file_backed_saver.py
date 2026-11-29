@@ -10,6 +10,7 @@ import logging
 import os
 import stat
 from contextlib import nullcontext
+from functools import cache
 from pathlib import Path
 from threading import Lock, RLock
 from uuid import uuid4
@@ -250,3 +251,9 @@ class FileBackedSaver(MemorySaver):
         with self._state_lock:
             super().put_writes(config, writes, task_id, task_path)
         self._save(config)
+
+
+@cache
+def get_default_checkpointer() -> FileBackedSaver:
+    """Share checkpoint state between the default workflow and direct node calls."""
+    return FileBackedSaver()
