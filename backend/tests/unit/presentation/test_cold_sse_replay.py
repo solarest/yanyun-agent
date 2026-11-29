@@ -559,6 +559,16 @@ async def test_late_team_streams_replay_assignment_and_member_approval(disk, tmp
     model = OfflineTeamModel()
     monkeypatch.setattr(dependencies, "get_llm_provider", lambda: model)
     monkeypatch.setattr(llm_provider_impl, "LLMProviderImpl", lambda: model)
+    run_team = dependencies.run_team_execution
+    worker_finished = asyncio.Event()
+
+    async def observe_worker(*args, **kwargs):
+        try:
+            return await run_team(*args, **kwargs)
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(dependencies, "run_team_execution", observe_worker)
     app = app_with(get_event_service())
     app.include_router(teams.router)
     app.include_router(task_routes.router)
@@ -599,13 +609,10 @@ async def test_late_team_streams_replay_assignment_and_member_approval(disk, tmp
         finally:
             decision = await client.post(f"/api/tasks/{child}/approvals", json=body)
             assert decision.status_code == 200, decision.text
-            async with asyncio.timeout(5):
-                while True:
-                    async with sessions() as db:
-                        team = await SQLiteTeamRepository(db).get_by_id("review")
-                    if team.status.value in ("completed", "failed"):
-                        break
-                    await asyncio.sleep(0.005)
+            await asyncio.wait_for(worker_finished.wait(), 5)
+            assert engine.pool.checkedout() == 0
+            async with sessions() as db:
+                team = await SQLiteTeamRepository(db).get_by_id("review")
         assert team.status.value == "completed"
         note.assert_not_awaited()
 
