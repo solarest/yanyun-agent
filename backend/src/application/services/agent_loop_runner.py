@@ -48,8 +48,8 @@ class AgentLoopRunner:
         task_completion_service: TaskCompletionService,
         default_model: str = "gpt-4",
         file_storage=None,
+        sub_agent_runtime_scope=None,
     ):
-        # 暴露 llm_provider：sub_agent_runtime_scope 以此判断能否构建隔离运行时
         self.llm_provider = llm_provider
         self._context = AgentLoopContext(
             agent_repo=agent_repo,
@@ -63,6 +63,7 @@ class AgentLoopRunner:
             tool_registry=tool_registry,
             workflow_builder=workflow_builder,
             default_model=default_model,
+            sub_agent_runtime_scope=sub_agent_runtime_scope,
         )
         self._lifecycle = AgentLoopLifecycle(
             task_repo=task_repo,

@@ -1,9 +1,11 @@
 """Executable import boundaries for the domain, persistence, and workflow."""
+import subprocess
+import sys
 from graphlib import TopologicalSorter
 
 import pytest
 
-from scripts.import_graph import import_graph
+from scripts.import_graph import SOURCE, import_graph
 
 
 @pytest.fixture(scope="module")
@@ -32,11 +34,30 @@ def test_infrastructure_never_imports_presentation(graph):
     assert not edges, sorted(edges)
 
 
-@pytest.mark.parametrize("package", ["src.infrastructure.database", "src.infrastructure.agent"])
-def test_runtime_package_imports_are_acyclic(graph, package):
-    modules = {module for module in graph if module == package or module.startswith(package + ".")}
-    # prepare() raises CycleError with the import chain, including local imports.
-    TopologicalSorter({module: graph[module] & modules for module in modules}).prepare()
+def test_all_runtime_imports_are_acyclic(graph):
+    # CycleError includes a full path through the modules, including function-local imports.
+    TopologicalSorter(graph).prepare()
+
+
+def test_sub_agent_scope_cannot_reach_the_use_case_or_runner(graph):
+    pending = ["src.application.tools.sub_agent_runtime"]
+    reached = set()
+    while pending:
+        module = pending.pop()
+        if module not in reached:
+            reached.add(module)
+            pending.extend(graph[module])
+    assert not reached.intersection({
+        "src.application.agent_loop.send_message", "src.application.services.agent_loop_runner",
+    })
+    assert not any(module.startswith("src.presentation.") for module in reached)
+
+
+def test_runner_can_be_imported_before_the_message_use_case():
+    subprocess.run(
+        [sys.executable, "-B", "-c", "from src.application.services.agent_loop_runner import AgentLoopRunner"],
+        cwd=SOURCE.parent, check=True, capture_output=True, text=True,
+    )
 
 
 def test_graph_resolves_namespaces_and_relative_runtime_imports(tmp_path):

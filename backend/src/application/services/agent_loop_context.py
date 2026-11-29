@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from src.application.tools.sub_agent_runtime import sub_agent_runtime_scope as default_sub_agent_runtime_scope
 from src.domain.aggregates.agent.state_groups import (
     ContextFields,
     ControlFields,
@@ -40,12 +41,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _lazy_sub_agent_runtime_scope():
-    """延迟导入 sub_agent_runtime_scope 以避免循环依赖。"""
-    from src.application.tools.sub_agent_runtime import sub_agent_runtime_scope
-    return sub_agent_runtime_scope
-
-
 class AgentLoopContext:
     """Agent Loop 依赖构建器
 
@@ -72,6 +67,7 @@ class AgentLoopContext:
         tool_registry: Optional[IToolRegistry],
         workflow_builder: Optional[IAgentWorkflowBuilder],
         default_model: str = "gpt-4",
+        sub_agent_runtime_scope=None,
     ):
         self._agent_repo = agent_repo
         self._llm_provider = llm_provider
@@ -83,6 +79,9 @@ class AgentLoopContext:
         self._tool_registry = tool_registry
         self._workflow_builder = workflow_builder
         self._default_model = default_model
+        self._sub_agent_runtime_scope = (
+            default_sub_agent_runtime_scope if sub_agent_runtime_scope is None else sub_agent_runtime_scope
+        )
 
         # 子组件
         from src.application.services.system_prompt_builder import SystemPromptBuilder
@@ -217,7 +216,7 @@ class AgentLoopContext:
                     DefaultErrorHandler(),
                 ]),
                 "send_message_use_case": send_message_use_case or self,
-                "sub_agent_runtime_scope": _lazy_sub_agent_runtime_scope(),
+                "sub_agent_runtime_scope": self._sub_agent_runtime_scope,
                 "task_repo": self._task_repo,
                 "parent_state": initial_state,
                 "parent_agent_id": agent_id,

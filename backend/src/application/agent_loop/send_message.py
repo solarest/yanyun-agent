@@ -9,8 +9,10 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, Optional
 
+from src.application.message_repositories import MessageRepositories
 from src.application.services.agent_loop_runner import AgentLoopRunner
 from src.application.services.session_title_generator import SessionTitleGenerator
+from src.application.services.task_completion_service import TaskCompletionService
 from src.domain.aggregates.session.session_message import (
     MessageStatus,
     SessionMessage,
@@ -67,6 +69,42 @@ class SendMessageUseCase:
         self.running_tasks = running_tasks if running_tasks is not None else {}
         self.default_model = default_model
         self._file_storage = file_storage
+
+    @classmethod
+    def from_repositories(
+        cls, repos: MessageRepositories, *, llm_provider, event_emitter, tool_registry,
+        running_tasks, file_storage=None, prompt_context=None, default_model="gpt-4",
+        runner_default_model=None,
+    ) -> "SendMessageUseCase":
+        title_generator = SessionTitleGenerator(llm_provider=llm_provider, session_repo=repos.sessions)
+        completion = TaskCompletionService(
+            message_repo=repos.messages, task_repo=repos.tasks, session_repo=repos.sessions,
+            file_storage=file_storage,
+        )
+        runner = AgentLoopRunner(
+            agent_repo=repos.agents, llm_provider=llm_provider, prompt_context=prompt_context,
+            message_repo=repos.messages, skill_repo=repos.skills, task_repo=repos.tasks,
+            session_repo=repos.sessions, event_emitter=event_emitter, tool_registry=tool_registry,
+            workflow_builder=None, task_completion_service=completion, file_storage=file_storage,
+            default_model=default_model if runner_default_model is None else runner_default_model,
+        )
+        return cls(
+            session_repo=repos.sessions, message_repo=repos.messages, task_repo=repos.tasks,
+            event_emitter=event_emitter, tool_registry=tool_registry, loop_runner=runner,
+            title_generator=title_generator, running_tasks=running_tasks, file_storage=file_storage,
+            default_model=default_model,
+        )
+
+    def build_sub_agent_use_case(self, repos: MessageRepositories) -> "SendMessageUseCase | None":
+        if self.loop_runner is None or not hasattr(self.loop_runner, "llm_provider"):
+            return None
+        # Direct child submissions keep their own default. The graph runner
+        # inherits the parent's model when it receives no model of its own.
+        return SendMessageUseCase.from_repositories(
+            repos, llm_provider=self.loop_runner.llm_provider, event_emitter=self.event_emitter,
+            tool_registry=self.tool_registry, running_tasks=self.running_tasks,
+            file_storage=self._file_storage, runner_default_model=self.default_model,
+        )
 
     async def execute(
         self,

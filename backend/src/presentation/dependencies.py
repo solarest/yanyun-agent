@@ -227,69 +227,20 @@ def get_send_message_use_case(request: Request):
     from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
 
     from src.application.agent_loop.send_message import SendMessageUseCase
-    from src.application.services.agent_loop_runner import AgentLoopRunner
-    from src.application.services.session_title_generator import SessionTitleGenerator
-    from src.application.services.task_completion_service import TaskCompletionService
-    from src.infrastructure.database.session import async_engine
-    from src.infrastructure.repositories.sqlite_task_repo import SQLiteTaskRepository
-    from src.infrastructure.repositories.sqlite_session_repo import SQLiteSessionRepository
-    from src.infrastructure.repositories.sqlite_session_message_repo import (
-        SQLiteSessionMessageRepository,
-    )
-    from src.infrastructure.skills import SQLiteSkillRepository
     from src.application.services.session_file_storage import SessionFileStorage
+    from src.infrastructure.database.session import async_engine
+    from src.infrastructure.repositories.message_repositories import sqlite_message_repositories
 
     bg_db = SAAsyncSession(async_engine)
-    bg_task_repo = SQLiteTaskRepository(bg_db)
-    bg_agent_repo = SQLiteAgentRepository(bg_db)
-    bg_session_repo = SQLiteSessionRepository(bg_db)
-    bg_message_repo = SQLiteSessionMessageRepository(bg_db)
-    bg_skill_repo = SQLiteSkillRepository(bg_db)
-
-    bg_event_emitter = request.app.state.event_service
-    bg_tool_registry = create_tool_registry()
-    bg_llm_provider = get_llm_provider()
-    bg_llm_settings = get_llm_settings()
-    bg_prompt_context = get_prompt_context()
-    bg_file_storage = SessionFileStorage()
-
-    title_generator = SessionTitleGenerator(
-        llm_provider=bg_llm_provider,
-        session_repo=bg_session_repo,
-    )
-    completion_service = TaskCompletionService(
-        message_repo=bg_message_repo,
-        task_repo=bg_task_repo,
-        session_repo=bg_session_repo,
-        file_storage=bg_file_storage,
-    )
-    loop_runner = AgentLoopRunner(
-        agent_repo=bg_agent_repo,
-        llm_provider=bg_llm_provider,
-        prompt_context=bg_prompt_context,
-        message_repo=bg_message_repo,
-        skill_repo=bg_skill_repo,
-        task_repo=bg_task_repo,
-        session_repo=bg_session_repo,
-        event_emitter=bg_event_emitter,
-        tool_registry=bg_tool_registry,
-        workflow_builder=None,
-        task_completion_service=completion_service,
-        default_model=bg_llm_settings.default_model,
-        file_storage=bg_file_storage,
-    )
-
-    return SendMessageUseCase(
-        session_repo=bg_session_repo,
-        message_repo=bg_message_repo,
-        task_repo=bg_task_repo,
-        event_emitter=bg_event_emitter,
-        tool_registry=bg_tool_registry,
-        loop_runner=loop_runner,
-        title_generator=title_generator,
-        default_model=bg_llm_settings.default_model,
+    return SendMessageUseCase.from_repositories(
+        sqlite_message_repositories(bg_db),
+        event_emitter=request.app.state.event_service,
+        tool_registry=create_tool_registry(),
+        llm_provider=get_llm_provider(),
+        default_model=get_llm_settings().default_model,
+        prompt_context=get_prompt_context(),
+        file_storage=SessionFileStorage(),
         running_tasks=request.app.state.running_tasks,
-        file_storage=bg_file_storage,
     )
 
 
