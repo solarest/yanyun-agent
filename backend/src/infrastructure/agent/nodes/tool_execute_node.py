@@ -357,7 +357,12 @@ class ToolExecuteNode(BaseNode):
             if in_graph:
                 # Keep internal task results in a subgraph so root updates retain their node names.
                 batch = entrypoint()(resolve_calls)
-                results = await batch.ainvoke(pending_tools)
+                # An omitted checkpoint_id selects the latest checkpoint. LangGraph 1.1
+                # treats a present checkpoint_id=None as replay and re-executes finished tasks.
+                settings = dict(config["configurable"])
+                if settings.get("checkpoint_id") is None:
+                    settings.pop("checkpoint_id", None)
+                results = await batch.ainvoke(pending_tools, {"configurable": settings})
             else:
                 results = await resolve_calls(pending_tools)
 

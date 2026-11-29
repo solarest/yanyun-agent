@@ -446,19 +446,21 @@ async def test_disk_only_default_tool_interrupt_waits_for_live_context(local):
 
 
 @pytest.mark.parametrize(
-    "first_decision, shell_calls, first_error",
-    [("deny", [], "user_denied"), ("allow_once", ["echo preview > first.txt"], None)],
+    "decisions, allowed_card",
+    [
+        (("deny", "deny"), None),
+        (("allow_once", "deny"), "first"),
+        (("deny", "allow_once", "deny"), "second"),
+    ],
 )
-async def test_default_tool_step_processes_each_card_and_tool_once(
-    local, first_decision, shell_calls, first_error
-):
+async def test_default_tool_step_processes_each_card_and_tool_once(local, decisions, allowed_card):
     registry = PendingApprovalRegistry()
     tools = ToolRegistry(build_default_pipeline(registry, SessionApprovalStore()))
     shell = AsyncMock(return_value=ToolResult(output="local preview"))
     lookup = AsyncMock(return_value=ToolResult(output="read locally"))
     tools.register(RegisteredTool(name="shell", description="", func=shell, policy=ToolPolicy()))
     tools.register(RegisteredTool(name="lookup", description="", func=lookup, policy=ToolPolicy()))
-    card_ids = ["first", "second"]
+    card_ids = ["first", "second", "third"][:len(decisions)]
     calls = [
         {"name": "shell", "id": key, "args": {"command": f"echo preview > {key}.txt"}}
         for key in card_ids
@@ -470,30 +472,33 @@ async def test_default_tool_step_processes_each_card_and_tool_once(
     await register_live_graph(local, graph, cfg)
     task_id = local.item.id
     async with approval_client(local, registry) as client:
-        first = await client.post("approvals", json={"toolCallId": "first", "decision": first_decision})
-        assert first.status_code == 200
-        if handle := local.manager._running.get(task_id):
-            await asyncio.wait_for(handle, 3)
-        async with local.sessions() as db:
-            assert (await SQLiteTaskRepository(db).get_by_id(task_id)).status is TaskStatus.RUNNING
-            assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
-        persisted_graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
-        pending = await persisted_graph.aget_state(config(local))
-        assert [it.value["toolCallId"] for t in pending.tasks for it in t.interrupts] == ["second"]
-        assert not await registry.has(task_id, "first")
-        assert await registry.has(task_id, "second")
-        lookup.assert_awaited_once()
-        assert [call.args[0]["command"] for call in shell.await_args_list] == shell_calls
-        second = await client.post("approvals", json={"toolCallId": "second", "decision": "deny"})
-        assert second.status_code == 200
-        await wait_for_completion(local)
+        for i, (key, decision) in enumerate(zip(card_ids, decisions, strict=True)):
+            reply = await client.post("approvals", json={"toolCallId": key, "decision": decision})
+            assert reply.status_code == 200
+            if handle := local.manager._running.get(task_id):
+                await asyncio.wait_for(handle, 3)
+            expected_calls = (
+                [f"echo preview > {allowed_card}.txt"] if allowed_card in card_ids[:i + 1] else []
+            )
+            assert [call.args[0]["command"] for call in shell.await_args_list] == expected_calls
+            lookup.assert_awaited_once()
+            assert not await registry.has(task_id, key)
+            if i + 1 < len(card_ids):
+                next_card = card_ids[i + 1]
+                async with local.sessions() as db:
+                    assert (await SQLiteTaskRepository(db).get_by_id(task_id)).status is TaskStatus.RUNNING
+                    assert await SQLiteSessionMessageRepository(db).list_by_session(local.item.session_id) == []
+                persisted_graph = AgentWorkflowBuilder.build_with_checkpointer(saver(local))
+                pending = await persisted_graph.aget_state(config(local))
+                assert [it.value["toolCallId"] for t in pending.tasks for it in t.interrupts] == [next_card]
+                assert await registry.has(task_id, next_card)
     snapshot = await graph.aget_state(cfg)
     assert snapshot.next == ()
     results = snapshot.values["tool_results"]
-    assert [results[key]["error"] for key in card_ids] == [first_error, "user_denied"]
+    assert [results[key]["error"] for key in card_ids] == [
+        None if key == allowed_card else "user_denied" for key in card_ids
+    ]
     assert results["read"]["output"] == "read locally"
-    assert [call.args[0]["command"] for call in shell.await_args_list] == shell_calls
-    lookup.assert_awaited_once()
     for key in card_ids:
         assert not await registry.has(task_id, key)
     events = local.storage.read_events(local.directory)
