@@ -162,9 +162,20 @@ class TaskCompletionService:
         completed_at = None
         final_turn = result.get("current_turn", task.current_turn)
 
+        # 状态 messages 以历史消息为种子，task_start_message_count 记录种子
+        # 边界；统计本轮产出（正文、工具调用、segments）时必须按边界切片，
+        # 否则历史内容会逐轮回灌进存库正文（雪球式累积）。
+        all_messages = list(result.get("messages", []))
+        start_count = result.get("task_start_message_count") or 0
+        turn_messages = (
+            all_messages[start_count:]
+            if isinstance(start_count, int) and 0 <= start_count <= len(all_messages)
+            else all_messages
+        )
+
         all_tool_calls = []
         all_tool_results = []
-        for msg in result.get("messages", []):
+        for msg in turn_messages:
             tc = None
             if isinstance(msg, dict):
                 tc = msg.get("tool_calls")
@@ -238,7 +249,7 @@ class TaskCompletionService:
             assistant_content = (
                 final_result
                 or error
-                or MessageContentService.extract_all_llm_content(result.get("messages", []))
+                or MessageContentService.extract_all_llm_content(turn_messages)
             )
         terminal_result = final_result or assistant_content
 
@@ -246,7 +257,7 @@ class TaskCompletionService:
 
         # 重建时间线 segments（保持与 SSE 流式运行时一致的展示顺序）
         segments = self._build_segments(
-            result.get("messages", []),
+            turn_messages,
             thinking_text,
             all_tool_results,
         )

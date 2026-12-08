@@ -144,6 +144,24 @@ class ContextCompactNode(BaseNode):
         if strategy == "skip":
             update.pop("messages", None)
 
+        # 压缩可能移除边界（task_start_message_count）之前的历史消息，
+        # 同步下调该边界，保证终态持久化按边界切片时仍只取本轮新增消息。
+        if "messages" in update:
+            boundary = state.get("task_start_message_count") or 0
+            removed_ids = {
+                m.id for m in update["messages"]
+                if isinstance(m, RemoveMessage) and m.id is not None
+            }
+            if boundary and removed_ids:
+                removed_before_boundary = sum(
+                    1 for msg in before_messages[:boundary]
+                    if getattr(msg, "id", None) in removed_ids
+                )
+                if removed_before_boundary:
+                    update["task_start_message_count"] = (
+                        boundary - removed_before_boundary
+                    )
+
         return update
 
 

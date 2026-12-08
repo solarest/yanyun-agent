@@ -8,7 +8,7 @@ import type { SessionMessage } from '@domain/entities/session';
 import { CommandConfirmCard } from './CommandConfirmCard';
 import { ClarifyCard } from './ClarifyCard';
 import type { ToolApprovals } from '@application/services/useToolApprovals';
-import { MultiClarifyCard, parseAllClarifyPrompts } from './MultiClarifyCard';
+import { MultiClarifyCard, parseAllClarifyPrompts, isContentOnlyClarify } from './MultiClarifyCard';
 import { ToolCallGroup } from './ToolCallGroup';
 import { ThinkingBlock } from './ThinkingBlock';
 import { buildTimeline, hasPendingApproval, type ToolTimelineItem } from './toolTimeline';
@@ -237,8 +237,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   );
 
   const allClarifyPrompts = parseAllClarifyPrompts(message.content);
-  const hasMultipleClarify = allClarifyPrompts.length > 1;
-  const hasSingleClarify = allClarifyPrompts.length === 1;
+  // 仅当内容纯粹是 clarify 问题块时才渲染澄清卡片；
+  // 混有真实回答的内容按普通消息渲染，避免回答被劫持隐藏
+  const clarifyOnly = isContentOnlyClarify(message.content, allClarifyPrompts);
+  const hasMultipleClarify = clarifyOnly && allClarifyPrompts.length > 1;
+  const hasSingleClarify = clarifyOnly && allClarifyPrompts.length === 1;
 
   const clarifyPrompt = hasSingleClarify ? allClarifyPrompts[0] : null;
   const contentIsClarifyPrompt = hasSingleClarify || hasMultipleClarify;

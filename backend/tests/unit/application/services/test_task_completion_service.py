@@ -299,3 +299,103 @@ async def test_finalize_keeps_small_tool_results_unchanged():
 
     saved_msg = message_repo.saved[0]
     assert saved_msg.tool_results[0]["result"] == small_output
+
+
+# ── Seeded-history exclusion in finalize() tests ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_finalize_excludes_seeded_history_from_assistant_content():
+    """finalize() 存库正文/segments 只取本轮新增消息，种子历史不回灌。
+
+    回归：历史 AI 消息（如旧 clarify 输出）混入本轮正文后，每轮存库
+    内容都会把全部历史拼一遍（雪球式累积），前端会把混入的
+    **Question** 块误渲染成澄清卡片。
+    """
+    message_repo = FakeMessageRepo()
+    service = TaskCompletionService(message_repo=message_repo)
+    task = Task(
+        id="task-1", message="test", workspace="/tmp",
+        status=TaskStatus.RUNNING, model="gpt-4",
+        config=TaskConfig(max_turns=10), max_turns=10,
+        agent_id="agent-1", session_id="session-1",
+    )
+
+    seeded = [
+        SystemMessage(content="# Bootstrap"),
+        HumanMessage(content="帮我看看近期的新闻"),
+        AIMessage(
+            content="**Question**: 你想了解哪方面的近期新闻？\n\n**Options**:\n  1. 科技"
+        ),
+        HumanMessage(content="科技"),
+    ]
+    result = {
+        "messages": seeded + [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "tc1", "name": "web_search", "args": {"query": "科技新闻"}}],
+            ),
+            ToolMessage(content="search results", tool_call_id="tc1"),
+            AIMessage(content="以下是科技新闻汇总", tool_calls=[]),
+        ],
+        "current_turn": 1,
+        "phase": "complete",
+        "task_start_message_count": len(seeded),
+        "tool_results": {
+            "tc1": {
+                "tool_name": "web_search",
+                "status": "success",
+                "output": "search results",
+            }
+        },
+    }
+
+    await service.finalize(
+        task=task,
+        session_id="session-1",
+        result=result,
+        persist_session_messages=True,
+    )
+
+    saved_msg = message_repo.saved[0]
+    # 本轮正文
+    assert "以下是科技新闻汇总" in saved_msg.content
+    # 种子历史不回灌
+    assert "**Question**" not in saved_msg.content
+    assert "你想了解哪方面的近期新闻" not in saved_msg.content
+    # segments 同样只含本轮消息
+    text_segments = [s["content"] for s in saved_msg.segments if s["type"] == "text"]
+    assert text_segments == ["以下是科技新闻汇总"]
+    # 本轮工具调用正常记录
+    assert [tc["name"] for tc in saved_msg.tool_calls] == ["web_search"]
+
+
+@pytest.mark.asyncio
+async def test_finalize_without_boundary_keeps_legacy_behavior():
+    """result 缺少 task_start_message_count 时回退为拼接全部消息（旧行为）。"""
+    message_repo = FakeMessageRepo()
+    service = TaskCompletionService(message_repo=message_repo)
+    task = Task(
+        id="task-1", message="test", workspace="/tmp",
+        status=TaskStatus.RUNNING, model="gpt-4",
+        config=TaskConfig(max_turns=10), max_turns=10,
+        agent_id="agent-1", session_id="session-1",
+    )
+
+    await service.finalize(
+        task=task,
+        session_id="session-1",
+        result={
+            "messages": [
+                AIMessage(content="older turn text", tool_calls=[]),
+                AIMessage(content="Done", tool_calls=[]),
+            ],
+            "current_turn": 1,
+            "phase": "complete",
+        },
+        persist_session_messages=True,
+    )
+
+    saved_msg = message_repo.saved[0]
+    assert "older turn text" in saved_msg.content
+    assert "Done" in saved_msg.content

@@ -26,23 +26,53 @@ interface MultiClarifyCardProps {
  */
 export const parseAllClarifyPrompts = (content: string): ClarifyPrompt[] => {
   const prompts: ClarifyPrompt[] = [];
-  
+
   // 尝试按 **Question** 分割多个问题
   const questionBlocks = content.split(/\*\*Question\*\*/i);
-  
+
   for (const block of questionBlocks) {
     // 跳过空块和纯空白块（防御性措施，避免 split 开头的空字符串）
     if (!block || !block.trim()) {
       continue;
     }
-    
+
     const prompt = parseClarifyPrompt(`**Question**${block}`);
     if (prompt) {
       prompts.push(prompt);
     }
   }
-  
+
   return prompts;
+};
+
+/**
+ * 判断整条消息内容是否仅由 clarify 问题块构成。
+ *
+ * 历史消息可能把 clarify 输出与真实回答拼在同一条 content 里，
+ * 只有「除问题/选项/工具标记外无其他正文」时才允许把整条消息
+ * 渲染成澄清卡片，避免真实回答被劫持隐藏。
+ */
+export const isContentOnlyClarify = (
+  content: string,
+  prompts: ClarifyPrompt[],
+): boolean => {
+  if (prompts.length === 0) return false;
+
+  let rest = content || '';
+  for (const prompt of prompts) {
+    if (prompt.question) rest = rest.split(prompt.question).join('');
+    for (const option of prompt.options) {
+      if (option) rest = rest.split(option).join('');
+    }
+  }
+  // 剩余部分只允许结构标记（Question/Options 头、序号、冒号、加粗）与空白
+  rest = rest
+    .replace(/\*\*Question\*\*/gi, '')
+    .replace(/\*\*Options\*\*/gi, '')
+    .replace(/\[Used Tools:[^\]]*\]/g, '')
+    .replace(/[\d\s.、:：*]+/g, '');
+
+  return rest.length === 0;
 };
 
 export const MultiClarifyCard: React.FC<MultiClarifyCardProps> = ({
